@@ -3,6 +3,7 @@
 
 pub mod eval;
 pub mod limits;
+mod ordering;
 pub mod score;
 mod search;
 

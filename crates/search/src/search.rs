@@ -12,6 +12,7 @@ use chess_core::{Move, MoveList, Position};
 
 use crate::eval::evaluate;
 use crate::limits::{Deadlines, SearchLimits};
+use crate::ordering::{MovePicker, score_move};
 use crate::score::{DRAW, INFINITY, MAX_PLY, Score, mated_in};
 
 /// Progress report after each completed iteration.
@@ -78,6 +79,8 @@ pub fn search(
     if root_moves.is_empty() {
         return result;
     }
+    // Initial root order; afterwards the previous best move leads each iteration.
+    root_moves.sort_by_key(|&mv| std::cmp::Reverse(score_move(pos, mv)));
 
     let max_depth = limits
         .depth
@@ -190,7 +193,7 @@ impl Searcher<'_> {
 
         let mut best = -INFINITY;
         self.history.push(pos.hash());
-        for &mv in moves.iter() {
+        for mv in MovePicker::new(pos, moves) {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
@@ -244,7 +247,7 @@ impl Searcher<'_> {
             generate_noisy(pos, &mut moves);
         }
 
-        for &mv in moves.iter() {
+        for mv in MovePicker::new(pos, moves) {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);

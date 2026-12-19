@@ -14,7 +14,7 @@ use chess_core::perft::perft as count_leaves;
 use chess_core::{Position, START_FEN};
 use search::SearchLimits;
 
-pub const DEFAULT_SEARCH_DEPTH: u32 = 5;
+pub const DEFAULT_SEARCH_DEPTH: u32 = 6;
 
 /// Diverse positions: openings, middlegames, endgames, tactics, Chess960.
 const SEARCH_POSITIONS: &[&str] = &[

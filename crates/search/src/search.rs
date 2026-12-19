@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chess_core::movegen::{generate_all, generate_noisy};
-use chess_core::{Move, MoveList, Position};
+use chess_core::{Move, MoveList, PieceType, Position};
 
 use crate::eval::evaluate;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::ordering::{History, Killers, MovePicker, is_quiet, push_killer, score_move};
-use crate::score::{DRAW, INFINITY, MAX_PLY, Score, mated_in};
+use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::tt::{Bound, TranspositionTable};
 
 /// Progress report after each completed iteration.
@@ -39,6 +39,15 @@ pub struct SearchResult {
 }
 
 const NO_KILLERS: Killers = [Move::NULL; 2];
+
+/// Shallower nodes are cheap enough to search without the null-move gamble.
+const NULL_MOVE_MIN_DEPTH: i32 = 3;
+
+/// Whether the side to move has a piece other than pawns and king.
+fn has_non_pawn_material(pos: &Position) -> bool {
+    let pawns_and_kings = pos.pieces(PieceType::Pawn) | pos.pieces(PieceType::King);
+    (pos.color(pos.side_to_move()) & !pawns_and_kings).any()
+}
 
 /// How often (in nodes) the clock and stop flag are polled.
 const POLL_INTERVAL: u64 = 1024;
@@ -71,6 +80,7 @@ pub fn search(
         pv: PvTable::new(),
         killers: [[Move::NULL; 2]; MAX_PLY],
         history: History::new(),
+        played: [Move::NULL; MAX_PLY],
     };
     searcher.hash_stack.extend_from_slice(history);
 
@@ -145,6 +155,9 @@ struct Searcher<'a> {
     /// Per ply; fresh for every search.
     killers: [Killers; MAX_PLY],
     history: History,
+    /// Move played at each ply of the current path; `Move::NULL` for a
+    /// null move.
+    played: [Move; MAX_PLY],
 }
 
 impl Searcher<'_> {
@@ -156,6 +169,7 @@ impl Searcher<'_> {
         for (i, &mv) in moves.iter().enumerate() {
             let mut child = *pos;
             child.make_move(mv);
+            self.played[0] = mv;
             let score = self.search_child(&child, depth - 1, 1, alpha, beta, i == 0);
             if self.aborted {
                 break;
@@ -219,7 +233,8 @@ impl Searcher<'_> {
         }
         // Check extension: forcing lines are resolved instead of being cut
         // at the horizon. Bounded by MAX_PLY and repetition detection.
-        if pos.in_check() {
+        let in_check = pos.in_check();
+        if in_check {
             depth += 1;
         }
         if depth <= 0 {
@@ -249,10 +264,37 @@ impl Searcher<'_> {
             }
         }
 
+        // Null-move pruning: if the opponent cannot punish passing, a real
+        // move would almost certainly fail high as well. Unsound in
+        // zugzwang, which mostly arises with only pawns left.
+        let pv_node = beta - alpha > 1;
+        if !pv_node
+            && !in_check
+            && depth >= NULL_MOVE_MIN_DEPTH
+            && !self.played[ply - 1].is_null()
+            && has_non_pawn_material(pos)
+            && evaluate(pos) >= beta
+        {
+            let reduction = 3 + depth / 4;
+            let mut child = *pos;
+            child.make_null_move();
+            self.played[ply] = Move::NULL;
+            self.hash_stack.push(pos.hash());
+            let score = -self.negamax(&child, depth - 1 - reduction, ply + 1, -beta, -beta + 1);
+            self.hash_stack.pop();
+            if self.aborted {
+                return 0;
+            }
+            if score >= beta {
+                // A mate found after passing is not proven for real moves.
+                return if score >= MATE_BOUND { beta } else { score };
+            }
+        }
+
         let mut moves = MoveList::new();
         generate_all(pos, &mut moves);
         if moves.is_empty() {
-            return if pos.in_check() { mated_in(ply) } else { DRAW };
+            return if in_check { mated_in(ply) } else { DRAW };
         }
         // Checked after mate detection: checkmate on the 100th ply still counts.
         if pos.halfmove_clock() >= 100 {
@@ -268,6 +310,7 @@ impl Searcher<'_> {
         for (i, mv) in picker.enumerate() {
             let mut child = *pos;
             child.make_move(mv);
+            self.played[ply] = mv;
             let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, i == 0);
             if self.aborted {
                 break;

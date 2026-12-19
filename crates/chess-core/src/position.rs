@@ -167,6 +167,31 @@ impl Position {
 
     // ----- Move execution --------------------------------------------------
 
+    /// Passes the turn without moving, for null-move pruning.
+    ///
+    /// Must not be called in check: the side to move would leave its king
+    /// en prise. The opponent cannot be in check afterwards, because it was
+    /// not in check before (the position is legal).
+    pub fn make_null_move(&mut self) {
+        debug_assert!(!self.in_check(), "make_null_move: side to move is in check");
+        if let Some(ep) = self.en_passant.take() {
+            self.hash ^= KEYS.en_passant(ep);
+        }
+        self.halfmove_clock += 1;
+        if self.side == Color::Black {
+            self.fullmove_number = self.fullmove_number.saturating_add(1);
+        }
+        self.side = !self.side;
+        self.hash ^= KEYS.side;
+        self.checkers = Bitboard::EMPTY;
+
+        debug_assert!(
+            self.check_invariants().is_ok(),
+            "{:?}",
+            self.check_invariants()
+        );
+    }
+
     #[inline(always)]
     fn put_piece(&mut self, piece: Piece, sq: Square) {
         debug_assert!(self.board[sq.index()].is_none());
@@ -382,5 +407,26 @@ impl fmt::Display for Position {
 impl fmt::Debug for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Position(\"{}\")", self.to_fen())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_move_passes_turn_and_clears_en_passant() {
+        let mut pos = Position::from_fen("4k3/8/8/8/3p4/8/4P3/4K3 w - - 0 1").unwrap();
+        pos.make_move(pos.parse_uci_move("e2e4", false).unwrap());
+        assert!(pos.en_passant().is_some());
+
+        let before = pos;
+        pos.make_null_move();
+        assert_eq!(pos.side_to_move(), Color::White);
+        assert_eq!(pos.en_passant(), None);
+        assert_eq!(pos.halfmove_clock(), before.halfmove_clock() + 1);
+        assert_eq!(pos.fullmove_number(), before.fullmove_number() + 1);
+        assert_eq!(pos.hash(), pos.compute_hash());
+        assert!(!pos.in_check());
     }
 }

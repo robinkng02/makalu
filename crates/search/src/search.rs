@@ -1,8 +1,7 @@
 //! Iterative-deepening alpha-beta search (negamax) with quiescence search.
 //!
-//! Deliberately minimal: every enhancement (transposition table, move
-//! ordering, pruning, reductions) is added separately and must prove its
-//! value in an SPRT test.
+//! Every enhancement is added separately and must prove its value in an
+//! SPRT test.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,6 +13,7 @@ use crate::eval::evaluate;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::ordering::{MovePicker, score_move};
 use crate::score::{DRAW, INFINITY, MAX_PLY, Score, mated_in};
+use crate::tt::{Bound, TranspositionTable};
 
 /// Progress report after each completed iteration.
 #[derive(Debug)]
@@ -23,6 +23,8 @@ pub struct SearchInfo<'a> {
     pub score: Score,
     pub nodes: u64,
     pub elapsed: Duration,
+    /// Transposition table fill in permille.
+    pub hashfull: u32,
     pub pv: &'a [Move],
 }
 
@@ -43,16 +45,20 @@ const POLL_INTERVAL: u64 = 1024;
 ///
 /// `history` holds the hashes of all game positions before `pos` (oldest
 /// first) for repetition detection. Setting `stop` aborts the search; the
-/// result of the last completed iteration is returned.
+/// result of the last completed iteration is returned. `tt` persists across
+/// searches; entries of earlier searches are aged, not cleared.
 pub fn search(
     pos: &Position,
     history: &[u64],
     limits: &SearchLimits,
     stop: &AtomicBool,
+    tt: &TranspositionTable,
     mut report: impl FnMut(&SearchInfo),
 ) -> SearchResult {
+    tt.new_search();
     let mut searcher = Searcher {
         stop,
+        tt,
         node_limit: limits.nodes.unwrap_or(u64::MAX),
         deadlines: limits.deadlines(pos.side_to_move()),
         start: Instant::now(),
@@ -109,6 +115,7 @@ pub fn search(
             score,
             nodes: searcher.nodes,
             elapsed: searcher.start.elapsed(),
+            hashfull: tt.hashfull(),
             pv: searcher.pv.line(0),
         });
         if searcher.soft_limit_reached() {
@@ -121,6 +128,7 @@ pub fn search(
 
 struct Searcher<'a> {
     stop: &'a AtomicBool,
+    tt: &'a TranspositionTable,
     node_limit: u64,
     deadlines: Deadlines,
     start: Instant,
@@ -151,6 +159,16 @@ impl Searcher<'_> {
             }
         }
         self.history.pop();
+        if !self.aborted {
+            self.tt.store(
+                pos.hash(),
+                self.pv.line(0)[0],
+                alpha,
+                depth,
+                Bound::Exact,
+                0,
+            );
+        }
         alpha
     }
 
@@ -181,6 +199,20 @@ impl Searcher<'_> {
             return evaluate(pos);
         }
 
+        let mut tt_move = Move::NULL;
+        if let Some(entry) = self.tt.probe(pos.hash(), ply) {
+            tt_move = entry.mv;
+            let cutoff = entry.depth >= depth
+                && match entry.bound {
+                    Bound::Exact => true,
+                    Bound::Lower => entry.score >= beta,
+                    Bound::Upper => entry.score <= alpha,
+                };
+            if cutoff {
+                return entry.score;
+            }
+        }
+
         let mut moves = MoveList::new();
         generate_all(pos, &mut moves);
         if moves.is_empty() {
@@ -191,9 +223,11 @@ impl Searcher<'_> {
             return DRAW;
         }
 
+        let original_alpha = alpha;
         let mut best = -INFINITY;
+        let mut best_move = Move::NULL;
         self.history.push(pos.hash());
-        for mv in MovePicker::new(pos, moves) {
+        for mv in MovePicker::new(pos, moves, tt_move) {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
@@ -204,6 +238,7 @@ impl Searcher<'_> {
                 best = score;
                 if score > alpha {
                     alpha = score;
+                    best_move = mv;
                     self.pv.update(ply, mv);
                     if alpha >= beta {
                         break;
@@ -212,6 +247,17 @@ impl Searcher<'_> {
             }
         }
         self.history.pop();
+        if !self.aborted {
+            let bound = if best >= beta {
+                Bound::Lower
+            } else if best > original_alpha {
+                Bound::Exact
+            } else {
+                Bound::Upper
+            };
+            self.tt
+                .store(pos.hash(), best_move, best, depth, bound, ply);
+        }
         best
     }
 
@@ -247,7 +293,7 @@ impl Searcher<'_> {
             generate_noisy(pos, &mut moves);
         }
 
-        for mv in MovePicker::new(pos, moves) {
+        for mv in MovePicker::new(pos, moves, Move::NULL) {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);

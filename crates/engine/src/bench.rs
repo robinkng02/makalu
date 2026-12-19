@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use chess_core::perft::perft as count_leaves;
 use chess_core::{Position, START_FEN};
-use search::SearchLimits;
+use search::{SearchLimits, TranspositionTable};
 
 pub const DEFAULT_SEARCH_DEPTH: u32 = 6;
 
@@ -42,11 +42,14 @@ pub fn search(depth: u32) {
         ..Default::default()
     };
     let stop = AtomicBool::new(false);
+    let tt = TranspositionTable::new(search::tt::DEFAULT_HASH_MB);
     let mut nodes = 0u64;
     let start = Instant::now();
     for fen in SEARCH_POSITIONS {
         let pos = Position::from_fen(fen).expect("bench FENs are valid");
-        nodes += search::search(&pos, &[], &limits, &stop, |_| {}).nodes;
+        // A fresh table per position keeps the node count deterministic.
+        tt.clear();
+        nodes += search::search(&pos, &[], &limits, &stop, &tt, |_| {}).nodes;
     }
     let secs = start.elapsed().as_secs_f64();
     println!(

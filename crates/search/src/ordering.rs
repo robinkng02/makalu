@@ -3,13 +3,14 @@
 //! Good ordering is what makes alpha-beta efficient: the earlier the best
 //! move is searched, the more of the remaining tree is cut off.
 //!
-//! Current scheme: captures and promotions first, ordered by MVV-LVA (most
-//! valuable victim, then least valuable attacker), then quiet moves, then
-//! under-promotions.
+//! Current scheme: the transposition-table move first, then captures and
+//! promotions ordered by MVV-LVA (most valuable victim, then least valuable
+//! attacker), then quiet moves, then under-promotions.
 
 use chess_core::moves::MAX_MOVES;
 use chess_core::{Move, MoveList, PieceType, Position};
 
+const TT_MOVE: i32 = i32::MAX;
 /// Noisy moves always sort above quiet moves.
 const NOISY_BASE: i32 = 1 << 20;
 const UNDERPROMOTION: i32 = -1;
@@ -26,10 +27,15 @@ pub(crate) struct MovePicker {
 }
 
 impl MovePicker {
-    pub(crate) fn new(pos: &Position, moves: MoveList) -> MovePicker {
+    /// `tt_move` (or `Move::NULL`) is searched first if it is in `moves`.
+    pub(crate) fn new(pos: &Position, moves: MoveList, tt_move: Move) -> MovePicker {
         let mut scores = [0; MAX_MOVES];
         for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
-            *score = score_move(pos, mv);
+            *score = if mv == tt_move {
+                TT_MOVE
+            } else {
+                score_move(pos, mv)
+            };
         }
         MovePicker {
             moves,
@@ -101,13 +107,21 @@ mod tests {
         )
         .unwrap();
         let moves = legal_moves(&pos);
-        let picked: Vec<Move> = MovePicker::new(&pos, moves.clone()).collect();
+        let picked: Vec<Move> = MovePicker::new(&pos, moves.clone(), Move::NULL).collect();
         assert_eq!(picked.len(), moves.len());
         for mv in moves.iter() {
             assert!(picked.contains(mv));
         }
         let scores: Vec<i32> = picked.iter().map(|&m| score_move(&pos, m)).collect();
         assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+    }
+
+    #[test]
+    fn tt_move_comes_first() {
+        let pos = Position::startpos();
+        let tt_move = pos.parse_uci_move("g2g3", false).unwrap();
+        let first = MovePicker::new(&pos, legal_moves(&pos), tt_move).next();
+        assert_eq!(first, Some(tt_move));
     }
 
     #[test]

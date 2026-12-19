@@ -129,6 +129,13 @@ impl Move {
     pub const fn raw(self) -> u16 {
         self.0
     }
+
+    /// Inverse of [`Move::raw`]. Any value decodes to some move, but it is
+    /// only legal if it appears in the position's legal move list.
+    #[inline(always)]
+    pub const fn from_raw(raw: u16) -> Move {
+        Move(raw)
+    }
 }
 
 impl fmt::Debug for Move {

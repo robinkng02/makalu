@@ -5,10 +5,17 @@ use std::sync::atomic::AtomicBool;
 use chess_core::movegen::legal_moves;
 use chess_core::{Move, Position, START_FEN};
 use search::score::{DRAW, MATE, is_mate};
-use search::{SearchLimits, SearchResult, search};
+use search::{SearchLimits, SearchResult, TranspositionTable, search};
 
 fn run(pos: &Position, history: &[u64], limits: &SearchLimits) -> SearchResult {
-    search(pos, history, limits, &AtomicBool::new(false), |_| {})
+    search(
+        pos,
+        history,
+        limits,
+        &AtomicBool::new(false),
+        &TranspositionTable::new(1),
+        |_| {},
+    )
 }
 
 fn run_fen(fen: &str, depth: u32) -> SearchResult {
@@ -111,6 +118,7 @@ fn stop_flag_aborts_and_still_returns_a_legal_move() {
         &[],
         &SearchLimits::default(),
         &AtomicBool::new(true),
+        &TranspositionTable::new(1),
         |_| {},
     );
     assert!(legal_moves(&pos).contains(&r.best_move));
@@ -125,18 +133,25 @@ fn reports_each_iteration_with_a_legal_pv() {
         depth: Some(4),
         ..Default::default()
     };
-    search(&root, &[], &limits, &AtomicBool::new(false), |info| {
-        let mut pos = root;
-        for &mv in info.pv {
-            assert!(
-                legal_moves(&pos).contains(&mv),
-                "illegal pv move {}",
-                uci(mv)
-            );
-            pos.make_move(mv);
-        }
-        assert!(!info.pv.is_empty());
-        depths.push(info.depth);
-    });
+    search(
+        &root,
+        &[],
+        &limits,
+        &AtomicBool::new(false),
+        &TranspositionTable::new(1),
+        |info| {
+            let mut pos = root;
+            for &mv in info.pv {
+                assert!(
+                    legal_moves(&pos).contains(&mv),
+                    "illegal pv move {}",
+                    uci(mv)
+                );
+                pos.make_move(mv);
+            }
+            assert!(!info.pv.is_empty());
+            depths.push(info.depth);
+        },
+    );
     assert_eq!(depths, [1, 2, 3, 4]);
 }

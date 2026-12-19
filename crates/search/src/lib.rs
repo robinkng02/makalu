@@ -6,6 +6,8 @@ pub mod limits;
 mod ordering;
 pub mod score;
 mod search;
+pub mod tt;
 
 pub use limits::SearchLimits;
 pub use search::{SearchInfo, SearchResult, search};
+pub use tt::TranspositionTable;

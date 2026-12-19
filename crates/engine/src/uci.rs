@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use chess_core::Position;
 use chess_core::perft::divide;
-use search::{SearchInfo, SearchLimits, score};
+use search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
+use search::{SearchInfo, SearchLimits, TranspositionTable, score};
 
 const NAME: &str = concat!("Engine ", env!("CARGO_PKG_VERSION"));
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
@@ -30,6 +31,7 @@ pub struct Uci<W: Write + Send + 'static> {
     history: Vec<u64>,
     chess960: bool,
     move_overhead: Duration,
+    tt: Arc<TranspositionTable>,
     out: Arc<Mutex<W>>,
     search: Option<SearchThread>,
 }
@@ -55,6 +57,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             history: Vec::new(),
             chess960: false,
             move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS),
+            tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
             out: Arc::new(Mutex::new(out)),
             search: None,
         }
@@ -89,6 +92,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             "ucinewgame" => {
                 self.stop_search();
                 self.position = Position::startpos();
+                self.tt.clear();
                 self.history.clear();
                 None
             }
@@ -143,6 +147,9 @@ impl<W: Write + Send + 'static> Uci<W> {
         self.send(format_args!("id name {NAME}"))?;
         self.send(format_args!("id author the Engine developers"))?;
         self.send(format_args!(
+            "option name Hash type spin default {DEFAULT_HASH_MB} min 1 max {MAX_HASH_MB}"
+        ))?;
+        self.send(format_args!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
         ))?;
         self.send(format_args!(
@@ -165,6 +172,14 @@ impl<W: Write + Send + 'static> Uci<W> {
                 "false" => false,
                 _ => return Err(format!("invalid value '{value}' for UCI_Chess960")),
             };
+        } else if name.eq_ignore_ascii_case("Hash") {
+            let mb = value
+                .parse::<usize>()
+                .ok()
+                .filter(|mb| (1..=MAX_HASH_MB).contains(mb))
+                .ok_or_else(|| format!("invalid value '{value}' for Hash"))?;
+            // The search thread has been joined, so this is the only reference.
+            self.tt = Arc::new(TranspositionTable::new(mb));
         } else if name.eq_ignore_ascii_case("Move Overhead") {
             let ms = value
                 .parse::<u64>()
@@ -246,13 +261,15 @@ impl<W: Write + Send + 'static> Uci<W> {
         let position = self.position;
         let history = self.history.clone();
         let chess960 = self.chess960;
+        let tt = Arc::clone(&self.tt);
 
         let handle = thread::Builder::new()
             .name("search".into())
             .spawn(move || {
-                let result = search::search(&position, &history, &limits, &thread_stop, |info| {
-                    let _ = send(&out, format_args!("{}", InfoLine { info, chess960 }));
-                });
+                let result =
+                    search::search(&position, &history, &limits, &thread_stop, &tt, |info| {
+                        let _ = send(&out, format_args!("{}", InfoLine { info, chess960 }));
+                    });
                 // UCI: in infinite mode, `bestmove` may only be sent after `stop`.
                 while limits.infinite && !thread_stop.load(Ordering::Acquire) {
                     thread::park();
@@ -317,11 +334,12 @@ impl fmt::Display for InfoLine<'_, '_> {
         let nps = (info.nodes as u128 * 1000) / ms.max(1);
         write!(
             f,
-            "info depth {} seldepth {} score {} nodes {} nps {nps} time {ms} pv",
+            "info depth {} seldepth {} score {} nodes {} nps {nps} hashfull {} time {ms} pv",
             info.depth,
             info.seldepth,
             score::uci(info.score),
             info.nodes,
+            info.hashfull,
         )?;
         for mv in info.pv {
             f.write_char(' ')?;

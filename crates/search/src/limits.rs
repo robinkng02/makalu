@@ -50,8 +50,13 @@ impl SearchLimits {
         let moves_to_go = self.moves_to_go.unwrap_or(DEFAULT_MOVES_TO_GO).max(1);
         let increment = self.increment[side.index()];
 
-        let soft = (available / moves_to_go + increment * 3 / 4).min(available / 2);
-        let hard = (soft * 3).min(available * 3 / 4);
+        // Planned time for this move. An iteration usually costs more than
+        // all previous ones together, so a new one only starts while at most
+        // half of the target is spent. The hard cap keeps half the clock in
+        // reserve, so latency cannot flag a nearly empty clock.
+        let target = (available / moves_to_go + increment * 3 / 4).min(available / 2);
+        let soft = target / 2;
+        let hard = (target * 2).min(available / 2);
         Deadlines {
             soft: Some(soft),
             hard: Some(hard),
@@ -87,7 +92,7 @@ mod tests {
             let d = limits.deadlines(Color::White);
             let (soft, hard) = (d.soft.unwrap(), d.hard.unwrap());
             assert!(
-                soft <= hard && hard < MS(remaining.max(1)),
+                soft <= hard && hard <= MS(remaining) / 2,
                 "{remaining}: {d:?}"
             );
         }

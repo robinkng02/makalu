@@ -206,7 +206,7 @@ impl Searcher<'_> {
     fn negamax(
         &mut self,
         pos: &Position,
-        depth: i32,
+        mut depth: i32,
         ply: usize,
         mut alpha: Score,
         beta: Score,
@@ -216,6 +216,11 @@ impl Searcher<'_> {
         if self.is_repetition(pos) {
             self.pv.clear(ply);
             return DRAW;
+        }
+        // Check extension: forcing lines are resolved instead of being cut
+        // at the horizon. Bounded by MAX_PLY and repetition detection.
+        if pos.in_check() {
+            depth += 1;
         }
         if depth <= 0 {
             return self.quiescence(pos, ply, alpha, beta);

@@ -7,7 +7,8 @@ UCI chess engine (standard chess and Chess960), written in Rust.
 | Crate | Purpose |
 |---|---|
 | `crates/chess-core` | Rules: types, bitboards, attack tables, position, legal move generation, FEN, perft |
-| `crates/engine` | Binary: UCI protocol, benchmark |
+| `crates/search` | Search, evaluation, time management (no I/O) |
+| `crates/engine` | Binary: UCI protocol (search on its own thread), benchmark |
 
 `chess-core/build.rs` generates the magic-bitboard and square-relation tables at build time, so there is no runtime initialisation and no global mutable state.
 
@@ -27,7 +28,7 @@ cargo build --release
 ./target/release/engine                            # UCI mode
 ```
 
-UCI extras: `go perft <depth>` (divide output), `d` (print the board).
+UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board).
 
 ## Git workflow
 

@@ -16,7 +16,8 @@ use chess_core::perft::divide;
 use search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
 use search::{SearchInfo, SearchLimits, TranspositionTable, score};
 
-const NAME: &str = concat!("Engine ", env!("CARGO_PKG_VERSION"));
+const NAME: &str = concat!("Kingster ", env!("CARGO_PKG_VERSION"));
+const AUTHOR: &str = "Robin";
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
 
@@ -145,7 +146,7 @@ impl<W: Write + Send + 'static> Uci<W> {
 
     fn identify(&self) -> io::Result<()> {
         self.send(format_args!("id name {NAME}"))?;
-        self.send(format_args!("id author the Engine developers"))?;
+        self.send(format_args!("id author {AUTHOR}"))?;
         self.send(format_args!(
             "option name Hash type spin default {DEFAULT_HASH_MB} min 1 max {MAX_HASH_MB}"
         ))?;

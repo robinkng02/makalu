@@ -3,6 +3,10 @@ name = "engine"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "kingster"
+path = "src/main.rs"
+
 [dependencies]
 chess-core = { path = "../chess-core" }
 search = { path = "../search" }

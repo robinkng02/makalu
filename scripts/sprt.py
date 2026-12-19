@@ -50,7 +50,11 @@ def cargo_build(source: Path, target_dir: Path) -> Path:
         env=env,
         check=True,
     )
-    return target_dir / "release" / "engine"
+    # Revisions before the rename build "engine"; the shared target
+    # directory may hold both binaries, so ask the manifest.
+    manifest = (source / "crates" / "engine" / "Cargo.toml").read_text()
+    binary = "kingster" if 'name = "kingster"' in manifest else "engine"
+    return target_dir / "release" / binary
 
 
 def build(rev: str) -> tuple[Path, str]:

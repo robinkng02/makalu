@@ -1,6 +1,6 @@
-# Chess Engine
+# Kingster
 
-UCI chess engine (standard chess and Chess960), written in Rust.
+Kingster is a UCI chess engine (standard chess and Chess960), written in Rust.
 
 ## Layout
 
@@ -8,7 +8,7 @@ UCI chess engine (standard chess and Chess960), written in Rust.
 |---|---|
 | `crates/chess-core` | Rules: types, bitboards, attack tables, position, legal move generation, FEN, perft |
 | `crates/search` | Search, evaluation, time management (no I/O) |
-| `crates/engine` | Binary: UCI protocol (search on its own thread), benchmark |
+| `crates/engine` | Binary `kingster`: UCI protocol (search on its own thread), benchmark |
 
 `chess-core/build.rs` generates the magic-bitboard and square-relation tables at build time, so there is no runtime initialisation and no global mutable state.
 
@@ -24,9 +24,9 @@ Key design decisions:
 cargo test                                         # unit tests + shallow perft (debug, invariants on)
 cargo test --release -p chess-core -- --ignored    # full perft suite
 cargo build --release
-./target/release/engine bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
-./target/release/engine perftbench                 # move generation benchmark, fails on wrong counts
-./target/release/engine                            # UCI mode
+./target/release/kingster bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
+./target/release/kingster perftbench                 # move generation benchmark, fails on wrong counts
+./target/release/kingster                            # UCI mode
 ```
 
 UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).

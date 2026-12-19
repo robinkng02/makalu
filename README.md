@@ -28,3 +28,9 @@ cargo build --release
 ```
 
 UCI extras: `go perft <depth>` (divide output), `d` (print the board).
+
+## Git workflow
+
+- `main`: stable state, updated by merging `dev` at milestones.
+- `dev`: integration branch; day-to-day work happens here (short-lived feature branches when useful).
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `refactor:`, `test:`, `docs:`, `chore:`).

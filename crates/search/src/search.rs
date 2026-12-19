@@ -153,10 +153,10 @@ impl Searcher<'_> {
         self.nodes += 1;
         let (mut alpha, beta) = (-INFINITY, INFINITY);
         self.hash_stack.push(pos.hash());
-        for &mv in moves {
+        for (i, &mv) in moves.iter().enumerate() {
             let mut child = *pos;
             child.make_move(mv);
-            let score = -self.negamax(&child, depth - 1, 1, -beta, -alpha);
+            let score = self.search_child(&child, depth - 1, 1, alpha, beta, i == 0);
             if self.aborted {
                 break;
             }
@@ -177,6 +177,30 @@ impl Searcher<'_> {
             );
         }
         alpha
+    }
+
+    /// Principal variation search: the first move gets the full window, the
+    /// rest a null window that only proves they are no better. A move that
+    /// beats alpha anyway is searched again with the full window.
+    /// Returns the score from the parent's point of view.
+    fn search_child(
+        &mut self,
+        child: &Position,
+        depth: i32,
+        ply: usize,
+        alpha: Score,
+        beta: Score,
+        first: bool,
+    ) -> Score {
+        if first {
+            return -self.negamax(child, depth, ply, -beta, -alpha);
+        }
+        let score = -self.negamax(child, depth, ply, -alpha - 1, -alpha);
+        if score > alpha && score < beta && !self.aborted {
+            -self.negamax(child, depth, ply, -beta, -alpha)
+        } else {
+            score
+        }
     }
 
     fn negamax(
@@ -236,10 +260,10 @@ impl Searcher<'_> {
         let mut quiets_tried = MoveList::new();
         self.hash_stack.push(pos.hash());
         let picker = MovePicker::new(pos, moves, tt_move, &self.killers[ply], &self.history);
-        for mv in picker {
+        for (i, mv) in picker.enumerate() {
             let mut child = *pos;
             child.make_move(mv);
-            let score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
+            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, i == 0);
             if self.aborted {
                 break;
             }

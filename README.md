@@ -28,7 +28,7 @@ cargo build --release
 ./target/release/engine                            # UCI mode
 ```
 
-UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board).
+UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
 
 ## Git workflow
 

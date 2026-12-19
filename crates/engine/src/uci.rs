@@ -116,6 +116,13 @@ impl<W: Write + Send + 'static> Uci<W> {
                 self.send(format_args!("{}", self.position))?;
                 None
             }
+            "eval" => {
+                let eval = search::eval::evaluate(&self.position);
+                self.send(format_args!(
+                    "info string static eval {eval} cp (side to move)"
+                ))?;
+                None
+            }
             "quit" => {
                 self.stop_search();
                 return Ok(false);

@@ -1,0 +1,157 @@
+//! Behavioural tests: mates, draws, tactics and limit handling.
+
+use std::sync::atomic::AtomicBool;
+
+use chess_core::movegen::legal_moves;
+use chess_core::{Move, Position, START_FEN};
+use search::score::{DRAW, MATE, is_mate};
+use search::{SearchLimits, SearchResult, TranspositionTable, search};
+
+fn run(pos: &Position, history: &[u64], limits: &SearchLimits) -> SearchResult {
+    search(
+        pos,
+        history,
+        limits,
+        &AtomicBool::new(false),
+        &TranspositionTable::new(1),
+        |_| {},
+    )
+}
+
+fn run_fen(fen: &str, depth: u32) -> SearchResult {
+    let limits = SearchLimits {
+        depth: Some(depth),
+        ..Default::default()
+    };
+    run(&Position::from_fen(fen).unwrap(), &[], &limits)
+}
+
+fn uci(mv: Move) -> String {
+    mv.uci(false).to_string()
+}
+
+#[test]
+fn finds_mate_in_one() {
+    // Back-rank mate: Ra8#.
+    let r = run_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", 3);
+    assert_eq!(uci(r.best_move), "a1a8");
+    assert_eq!(r.score, MATE - 1);
+}
+
+#[test]
+fn finds_mate_in_two() {
+    // Rook roller, two solutions: 1. Rb7 (or Ra7) Kg8 2. Ra8# (Rb8#).
+    let r = run_fen("7k/8/8/8/8/8/1R6/R5K1 w - - 0 1", 4);
+    assert!(["b2b7", "a1a7"].contains(&uci(r.best_move).as_str()));
+    assert_eq!(r.score, MATE - 3);
+}
+
+#[test]
+fn reports_being_mated() {
+    let r = run_fen("7k/8/8/8/8/8/5PPP/r5K1 w - - 0 1", 2);
+    assert_eq!(r.best_move, Move::NULL);
+    assert_eq!(r.score, -MATE);
+}
+
+#[test]
+fn stalemate_is_draw() {
+    let r = run_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 2);
+    assert_eq!(r.best_move, Move::NULL);
+    assert_eq!(r.score, DRAW);
+}
+
+#[test]
+fn wins_hanging_queen() {
+    let r = run_fen("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1", 2);
+    assert_eq!(uci(r.best_move), "d2d5");
+}
+
+#[test]
+fn quiescence_sees_recapture() {
+    // Rxd5 exd5 loses the rook for a pawn; depth 1 relies on quiescence.
+    let r = run_fen("4k3/8/4p3/3p4/8/8/3R4/4K3 w - - 0 1", 1);
+    assert_ne!(uci(r.best_move), "d2d5");
+}
+
+#[test]
+fn repetition_of_game_position_is_draw() {
+    // White is a queen down; returning to a position from the game history
+    // must be scored as a draw.
+    let start = Position::from_fen("6k1/8/8/8/8/8/q7/6K1 w - - 10 40").unwrap();
+    let mut pos = start;
+    let mut history = Vec::new();
+    for text in ["g1h1", "a2b2", "h1g1", "b2a2"] {
+        history.push(pos.hash());
+        pos.make_move(pos.parse_uci_move(text, false).unwrap());
+    }
+    assert_eq!(pos.hash(), start.hash());
+
+    let limits = SearchLimits {
+        depth: Some(1),
+        ..Default::default()
+    };
+    assert!(run(&pos, &[], &limits).score < -500);
+    assert_eq!(run(&pos, &history, &limits).score, DRAW);
+}
+
+#[test]
+fn node_limit_is_respected_and_deterministic() {
+    let limits = SearchLimits {
+        nodes: Some(20_000),
+        ..Default::default()
+    };
+    let pos = Position::startpos();
+    let a = run(&pos, &[], &limits);
+    let b = run(&pos, &[], &limits);
+    assert!(a.nodes <= 20_000, "{}", a.nodes);
+    assert_eq!(
+        (a.best_move, a.score, a.depth),
+        (b.best_move, b.score, b.depth)
+    );
+}
+
+#[test]
+fn stop_flag_aborts_and_still_returns_a_legal_move() {
+    let pos = Position::startpos();
+    let r = search(
+        &pos,
+        &[],
+        &SearchLimits::default(),
+        &AtomicBool::new(true),
+        &TranspositionTable::new(1),
+        |_| {},
+    );
+    assert!(legal_moves(&pos).contains(&r.best_move));
+    assert!(!is_mate(r.score));
+}
+
+#[test]
+fn reports_each_iteration_with_a_legal_pv() {
+    let root = Position::from_fen(START_FEN).unwrap();
+    let mut depths = Vec::new();
+    let limits = SearchLimits {
+        depth: Some(4),
+        ..Default::default()
+    };
+    search(
+        &root,
+        &[],
+        &limits,
+        &AtomicBool::new(false),
+        &TranspositionTable::new(1),
+        |info| {
+            let mut pos = root;
+            for &mv in info.pv {
+                assert!(
+                    legal_moves(&pos).contains(&mv),
+                    "illegal pv move {}",
+                    uci(mv)
+                );
+                pos.make_move(mv);
+            }
+            assert!(!info.pv.is_empty());
+            depths.push(info.depth);
+        },
+    );
+    assert_eq!(depths, [1, 2, 3, 4]);
+}

@@ -1,86 +1,168 @@
 //! UCI protocol front end.
 //!
-//! Invalid input never terminates the engine: errors are reported as
-//! `info string` lines and the previous state is kept.
+//! The search runs on its own thread so that `stop`, `isready` and `quit`
+//! are answered at any time. Invalid input never terminates the engine:
+//! errors are reported as `info string` lines and the previous state is kept.
 
+use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, Write};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use chess_core::Position;
-use chess_core::movegen::legal_moves;
 use chess_core::perft::divide;
+use search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
+use search::{SearchInfo, SearchLimits, TranspositionTable, score};
 
-const NAME: &str = concat!("Engine ", env!("CARGO_PKG_VERSION"));
+const NAME: &str = concat!("Kingster ", env!("CARGO_PKG_VERSION"));
+const AUTHOR: &str = "Robin";
+const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
+const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
 
-pub struct Uci {
-    position: Position,
-    chess960: bool,
+struct SearchThread {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
 }
 
-impl Default for Uci {
-    fn default() -> Uci {
+pub struct Uci<W: Write + Send + 'static> {
+    position: Position,
+    /// Hashes of all game positions before `position`, for repetition detection.
+    history: Vec<u64>,
+    chess960: bool,
+    move_overhead: Duration,
+    tt: Arc<TranspositionTable>,
+    out: Arc<Mutex<W>>,
+    search: Option<SearchThread>,
+}
+
+/// Writes one line and flushes. Output from the UCI and search threads is
+/// serialised through the mutex, so lines never interleave.
+fn send<W: Write>(out: &Mutex<W>, line: fmt::Arguments) -> io::Result<()> {
+    let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+    out.write_fmt(line)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+enum Go {
+    Perft(u32),
+    Search(SearchLimits),
+}
+
+impl<W: Write + Send + 'static> Uci<W> {
+    pub fn new(out: W) -> Uci<W> {
         Uci {
             position: Position::startpos(),
+            history: Vec::new(),
             chess960: false,
+            move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS),
+            tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
+            out: Arc::new(Mutex::new(out)),
+            search: None,
         }
     }
-}
 
-impl Uci {
-    /// Reads commands from stdin until `quit` or end of input.
-    pub fn run(&mut self) -> io::Result<()> {
-        let stdin = io::stdin();
-        let mut out = io::stdout().lock();
-        for line in stdin.lock().lines() {
-            if !self.handle(line?.trim(), &mut out)? {
+    /// Processes commands until `quit` or end of input.
+    pub fn run(&mut self, input: impl BufRead) -> io::Result<()> {
+        for line in input.lines() {
+            if !self.handle(line?.trim())? {
                 break;
             }
-            out.flush()?;
         }
+        self.stop_search();
         Ok(())
     }
 
-    /// Handles one command line. Returns `false` on `quit`.
-    pub fn handle(&mut self, line: &str, out: &mut impl Write) -> io::Result<bool> {
+    /// Handles one command line. Returns `false` on `quit`. Only output
+    /// failures are returned as errors; bad commands are reported to the GUI.
+    pub fn handle(&mut self, line: &str) -> io::Result<bool> {
         let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
-        let result = match command {
-            "" => Ok(()),
+        let error = match command {
+            "" => None,
             "uci" => {
-                writeln!(out, "id name {NAME}")?;
-                writeln!(out, "id author the Engine developers")?;
-                writeln!(out, "option name UCI_Chess960 type check default false")?;
-                writeln!(out, "uciok")?;
-                Ok(())
+                self.identify()?;
+                None
             }
             "isready" => {
-                writeln!(out, "readyok")?;
-                Ok(())
+                self.send(format_args!("readyok"))?;
+                None
             }
             "ucinewgame" => {
+                self.stop_search();
                 self.position = Position::startpos();
-                Ok(())
+                self.tt.clear();
+                self.history.clear();
+                None
             }
-            "setoption" => self.set_option(args),
-            "position" => self.set_position(args),
-            "go" => self.go(args, out),
+            "setoption" => {
+                self.stop_search();
+                self.set_option(args).err()
+            }
+            "position" => {
+                self.stop_search();
+                self.set_position(args).err()
+            }
+            "go" => {
+                self.stop_search();
+                match self.parse_go(args) {
+                    Ok(Go::Perft(depth)) => self.perft(depth).map(|()| None)?,
+                    Ok(Go::Search(limits)) => self.start_search(limits).map(|()| None)?,
+                    Err(e) => Some(e),
+                }
+            }
+            "stop" => {
+                self.stop_search();
+                None
+            }
             "d" => {
-                writeln!(out, "{}", self.position)?;
-                Ok(())
+                self.send(format_args!("{}", self.position))?;
+                None
             }
-            "quit" => return Ok(false),
-            _ => Err(format!("unknown command '{command}'")),
+            "eval" => {
+                let eval = search::eval::evaluate(&self.position);
+                self.send(format_args!(
+                    "info string static eval {eval} cp (side to move)"
+                ))?;
+                None
+            }
+            "quit" => {
+                self.stop_search();
+                return Ok(false);
+            }
+            _ => Some(format!("unknown command '{command}'")),
         };
-        if let Err(message) = result {
-            writeln!(out, "info string error: {message}")?;
+        if let Some(message) = error {
+            self.send(format_args!("info string error: {message}"))?;
         }
         Ok(true)
+    }
+
+    fn send(&self, line: fmt::Arguments) -> io::Result<()> {
+        send(&self.out, line)
+    }
+
+    fn identify(&self) -> io::Result<()> {
+        self.send(format_args!("id name {NAME}"))?;
+        self.send(format_args!("id author {AUTHOR}"))?;
+        self.send(format_args!(
+            "option name Hash type spin default {DEFAULT_HASH_MB} min 1 max {MAX_HASH_MB}"
+        ))?;
+        self.send(format_args!(
+            "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
+        ))?;
+        self.send(format_args!(
+            "option name UCI_Chess960 type check default false"
+        ))?;
+        self.send(format_args!("uciok"))
     }
 
     fn set_option(&mut self, args: &str) -> Result<(), String> {
         let rest = args
             .strip_prefix("name ")
-            .ok_or("expected 'setoption name <id>'")?;
+            .ok_or("expected 'setoption name <id> [value <x>]'")?;
         let (name, value) = match rest.split_once(" value ") {
             Some((name, value)) => (name.trim(), value.trim()),
             None => (rest.trim(), ""),
@@ -91,10 +173,25 @@ impl Uci {
                 "false" => false,
                 _ => return Err(format!("invalid value '{value}' for UCI_Chess960")),
             };
-            Ok(())
+        } else if name.eq_ignore_ascii_case("Hash") {
+            let mb = value
+                .parse::<usize>()
+                .ok()
+                .filter(|mb| (1..=MAX_HASH_MB).contains(mb))
+                .ok_or_else(|| format!("invalid value '{value}' for Hash"))?;
+            // The search thread has been joined, so this is the only reference.
+            self.tt = Arc::new(TranspositionTable::new(mb));
+        } else if name.eq_ignore_ascii_case("Move Overhead") {
+            let ms = value
+                .parse::<u64>()
+                .ok()
+                .filter(|ms| *ms <= MAX_MOVE_OVERHEAD_MS)
+                .ok_or_else(|| format!("invalid value '{value}' for Move Overhead"))?;
+            self.move_overhead = Duration::from_millis(ms);
         } else {
-            Err(format!("unknown option '{name}'"))
+            return Err(format!("unknown option '{name}'"));
         }
+        Ok(())
     }
 
     /// `position (startpos | fen <fen>) [moves <m1> ...]`. The new position
@@ -111,50 +208,145 @@ impl Uci {
         } else {
             return Err("expected 'startpos' or 'fen <fen>'".into());
         };
+        let mut history = Vec::new();
         for text in moves.split_whitespace() {
             let mv = position
                 .parse_uci_move(text, self.chess960)
                 .ok_or_else(|| format!("illegal move '{text}'"))?;
+            history.push(position.hash());
             position.make_move(mv);
         }
         self.position = position;
+        self.history = history;
         Ok(())
     }
 
-    fn go(&mut self, args: &str, out: &mut impl Write) -> Result<(), String> {
-        let mut tokens = args.split_whitespace();
-        if tokens.next() == Some("perft") {
-            let depth = tokens
-                .next()
-                .and_then(|d| d.parse::<u32>().ok())
-                .ok_or("expected 'go perft <depth>'")?;
-            return self.perft(depth, out).map_err(|e| e.to_string());
+    fn parse_go(&self, args: &str) -> Result<Go, String> {
+        fn value<T: std::str::FromStr>(name: &str, token: Option<&str>) -> Result<T, String> {
+            token
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| format!("missing or invalid value for '{name}'"))
         }
-        // Search arrives with milestone 2; until then answer with a legal
-        // move so GUIs and test harnesses keep working.
-        let best = legal_moves(&self.position)
-            .first()
-            .copied()
-            .unwrap_or_default();
-        writeln!(out, "bestmove {}", best.uci(self.chess960)).map_err(|e| e.to_string())
+        // Some GUIs send negative clock times when flagging; treat them as 0.
+        fn millis(name: &str, token: Option<&str>) -> Result<Duration, String> {
+            value::<i64>(name, token).map(|ms| Duration::from_millis(ms.max(0) as u64))
+        }
+
+        let mut limits = SearchLimits {
+            move_overhead: self.move_overhead,
+            ..Default::default()
+        };
+        let mut tokens = args.split_whitespace();
+        while let Some(token) = tokens.next() {
+            match token {
+                "infinite" | "ponder" => limits.infinite = true,
+                "perft" => return value(token, tokens.next()).map(Go::Perft),
+                "wtime" => limits.time[0] = Some(millis(token, tokens.next())?),
+                "btime" => limits.time[1] = Some(millis(token, tokens.next())?),
+                "winc" => limits.increment[0] = millis(token, tokens.next())?,
+                "binc" => limits.increment[1] = millis(token, tokens.next())?,
+                "movetime" => limits.movetime = Some(millis(token, tokens.next())?),
+                "movestogo" => limits.moves_to_go = Some(value(token, tokens.next())?),
+                "depth" => limits.depth = Some(value(token, tokens.next())?),
+                "nodes" => limits.nodes = Some(value(token, tokens.next())?),
+                _ => return Err(format!("unsupported go parameter '{token}'")),
+            }
+        }
+        Ok(Go::Search(limits))
+    }
+
+    fn start_search(&mut self, limits: SearchLimits) -> io::Result<()> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let out = Arc::clone(&self.out);
+        let position = self.position;
+        let history = self.history.clone();
+        let chess960 = self.chess960;
+        let tt = Arc::clone(&self.tt);
+
+        let handle = thread::Builder::new()
+            .name("search".into())
+            .spawn(move || {
+                let result =
+                    search::search(&position, &history, &limits, &thread_stop, &tt, |info| {
+                        let _ = send(&out, format_args!("{}", InfoLine { info, chess960 }));
+                    });
+                // UCI: in infinite mode, `bestmove` may only be sent after `stop`.
+                while limits.infinite && !thread_stop.load(Ordering::Acquire) {
+                    thread::park();
+                }
+                let _ = send(
+                    &out,
+                    format_args!("bestmove {}", result.best_move.uci(chess960)),
+                );
+            })?;
+        self.search = Some(SearchThread { stop, handle });
+        Ok(())
+    }
+
+    /// Signals the running search (if any) to stop and waits for its
+    /// `bestmove`. Safe to call when no search is running.
+    fn stop_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            search.stop.store(true, Ordering::Release);
+            search.handle.thread().unpark();
+            if search.handle.join().is_err() {
+                let _ = self.send(format_args!("info string error: search thread panicked"));
+            }
+        }
+    }
+
+    /// Waits for a finite search to finish on its own.
+    #[cfg(test)]
+    fn wait_for_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            search.handle.join().expect("search thread panicked");
+        }
     }
 
     /// Divide output in the format used by common perft debugging tools.
-    fn perft(&self, depth: u32, out: &mut impl Write) -> io::Result<()> {
+    fn perft(&self, depth: u32) -> io::Result<()> {
         let start = Instant::now();
         let split = divide(&self.position, depth);
         let total: u64 = split.iter().map(|&(_, n)| n).sum();
         let elapsed = start.elapsed();
         for (mv, nodes) in &split {
-            writeln!(out, "{}: {nodes}", mv.uci(self.chess960))?;
+            self.send(format_args!("{}: {nodes}", mv.uci(self.chess960)))?;
         }
-        writeln!(out, "\nNodes searched: {total}")?;
-        writeln!(
-            out,
+        self.send(format_args!("\nNodes searched: {total}"))?;
+        self.send(format_args!(
             "info string time {} ms, {:.0} knps",
             elapsed.as_millis(),
             total as f64 / elapsed.as_secs_f64().max(1e-9) / 1e3
-        )
+        ))
+    }
+}
+
+/// `info depth … score … pv …` line for one completed iteration.
+struct InfoLine<'a, 'b> {
+    info: &'a SearchInfo<'b>,
+    chess960: bool,
+}
+
+impl fmt::Display for InfoLine<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let info = self.info;
+        let ms = info.elapsed.as_millis();
+        let nps = (info.nodes as u128 * 1000) / ms.max(1);
+        write!(
+            f,
+            "info depth {} seldepth {} score {} nodes {} nps {nps} hashfull {} time {ms} pv",
+            info.depth,
+            info.seldepth,
+            score::uci(info.score),
+            info.nodes,
+            info.hashfull,
+        )?;
+        for mv in info.pv {
+            f.write_char(' ')?;
+            write!(f, "{}", mv.uci(self.chess960))?;
+        }
+        Ok(())
     }
 }
 
@@ -162,13 +354,38 @@ impl Uci {
 mod tests {
     use super::*;
 
-    fn run(commands: &[&str]) -> (Uci, String) {
-        let mut uci = Uci::default();
-        let mut out = Vec::new();
-        for c in commands {
-            uci.handle(c, &mut out).unwrap();
+    /// Thread-safe output buffer shared between the test and the engine.
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
         }
-        (uci, String::from_utf8(out).unwrap())
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buffer {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    fn engine() -> (Uci<Buffer>, Buffer) {
+        let buffer = Buffer::default();
+        (Uci::new(buffer.clone()), buffer)
+    }
+
+    fn run(commands: &[&str]) -> (Uci<Buffer>, String) {
+        let (mut uci, buffer) = engine();
+        for c in commands {
+            uci.handle(c).unwrap();
+        }
+        uci.wait_for_search();
+        (uci, buffer.text())
     }
 
     #[test]
@@ -178,13 +395,15 @@ mod tests {
     }
 
     #[test]
-    fn position_with_moves() {
+    fn position_with_moves_records_history() {
         let (uci, out) = run(&["position startpos moves e2e4 e7e5 g1f3"]);
         assert!(out.is_empty(), "{out}");
         assert_eq!(
             uci.position.to_fen(),
             "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
         );
+        assert_eq!(uci.history.len(), 3);
+        assert_eq!(uci.history[0], Position::startpos().hash());
     }
 
     #[test]
@@ -193,14 +412,66 @@ mod tests {
             "position startpos moves e2e4",
             "position startpos moves e2e4 e2e4",
             "position fen nonsense",
+            "go wtime",
+            "setoption name Move Overhead value -1",
             "frobnicate",
         ]);
-        assert_eq!(out.matches("info string error").count(), 3, "{out}");
+        assert_eq!(out.matches("info string error").count(), 5, "{out}");
+        assert_eq!(uci.history.len(), 1);
         assert_eq!(
-            uci.position
-                .piece_on("e4".parse().unwrap())
-                .map(|p| p.to_char()),
-            Some('P')
+            uci.move_overhead,
+            Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS)
+        );
+    }
+
+    #[test]
+    fn go_depth_reports_info_and_bestmove() {
+        let (_, out) = run(&[
+            "position fen 6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1",
+            "go depth 3",
+        ]);
+        assert!(out.contains("info depth 3 "), "{out}");
+        assert!(out.contains("score mate 1"), "{out}");
+        assert!(out.trim_end().ends_with("bestmove a1a8"), "{out}");
+    }
+
+    #[test]
+    fn no_legal_moves_gives_null_move() {
+        let (_, out) = run(&["position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", "go depth 2"]);
+        assert!(out.contains("bestmove 0000"), "{out}");
+    }
+
+    #[test]
+    fn infinite_search_waits_for_stop_and_isready_stays_responsive() {
+        let (mut uci, buffer) = engine();
+        uci.handle("go infinite").unwrap();
+        uci.handle("isready").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(buffer.text().contains("readyok"));
+        assert!(!buffer.text().contains("bestmove"));
+        uci.handle("stop").unwrap();
+        assert_eq!(buffer.text().matches("bestmove").count(), 1);
+    }
+
+    #[test]
+    fn go_parses_clock_parameters() {
+        let (uci, _) = engine();
+        let Ok(Go::Search(l)) =
+            uci.parse_go("wtime 1000 btime -5 winc 10 binc 20 movestogo 5 infinite depth 7")
+        else {
+            panic!("parse failed");
+        };
+        assert_eq!(
+            l.time,
+            [Some(Duration::from_millis(1000)), Some(Duration::ZERO)]
+        );
+        assert_eq!(
+            l.increment,
+            [Duration::from_millis(10), Duration::from_millis(20)]
+        );
+        assert_eq!(
+            (l.moves_to_go, l.depth, l.infinite),
+            (Some(5), Some(7), true)
         );
     }
 

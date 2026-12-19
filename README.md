@@ -1,13 +1,14 @@
-# Chess Engine
+# Kingster
 
-UCI chess engine (standard chess and Chess960), written in Rust.
+Kingster is a UCI chess engine (standard chess and Chess960), written in Rust.
 
 ## Layout
 
 | Crate | Purpose |
 |---|---|
 | `crates/chess-core` | Rules: types, bitboards, attack tables, position, legal move generation, FEN, perft |
-| `crates/engine` | Binary: UCI protocol, benchmark |
+| `crates/search` | Search, evaluation, time management (no I/O) |
+| `crates/engine` | Binary `kingster`: UCI protocol (search on its own thread), benchmark |
 
 `chess-core/build.rs` generates the magic-bitboard and square-relation tables at build time, so there is no runtime initialisation and no global mutable state.
 
@@ -23,8 +24,25 @@ Key design decisions:
 cargo test                                         # unit tests + shallow perft (debug, invariants on)
 cargo test --release -p chess-core -- --ignored    # full perft suite
 cargo build --release
-./target/release/engine bench                      # perft speed benchmark, fails on wrong counts
-./target/release/engine                            # UCI mode
+./target/release/kingster bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
+./target/release/kingster perftbench                 # move generation benchmark, fails on wrong counts
+./target/release/kingster                            # UCI mode
 ```
 
-UCI extras: `go perft <depth>` (divide output), `d` (print the board).
+UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
+
+## Testing changes (SPRT)
+
+```sh
+./scripts/setup-tools.sh            # once: builds fastchess, downloads the opening book into tools/
+./scripts/sprt.py dev               # working tree vs. dev, gainer bounds [0, 5]
+./scripts/sprt.py main dev --elo0 -5 --elo1 0   # non-regression test between two revisions
+```
+
+Every change that affects playing strength is merged only after passing an SPRT test. The bench node count is a fingerprint of the search: it changes only when search behaviour changes, so commits that modify the search state it in the message (`Bench: <nodes>`).
+
+## Git workflow
+
+- `main`: stable state, updated by merging `dev` at milestones.
+- `dev`: integration branch; day-to-day work happens here (short-lived feature branches when useful).
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `refactor:`, `test:`, `docs:`, `chore:`).

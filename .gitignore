@@ -21,3 +21,6 @@
 /data/
 /nets/
 /logs/
+
+# Test tooling, engine builds and match results (see scripts/)
+/tools/

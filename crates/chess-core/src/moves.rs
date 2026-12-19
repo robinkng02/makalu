@@ -8,7 +8,7 @@
 //! single encoding covers standard chess and Chess960 alike.
 
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 
 use crate::types::{PieceType, Square};
 
@@ -129,6 +129,13 @@ impl Move {
     pub const fn raw(self) -> u16 {
         self.0
     }
+
+    /// Inverse of [`Move::raw`]. Any value decodes to some move, but it is
+    /// only legal if it appears in the position's legal move list.
+    #[inline(always)]
+    pub const fn from_raw(raw: u16) -> Move {
+        Move(raw)
+    }
 }
 
 impl fmt::Debug for Move {
@@ -212,6 +219,13 @@ impl Deref for MoveList {
     #[inline(always)]
     fn deref(&self) -> &[Move] {
         self.as_slice()
+    }
+}
+
+impl DerefMut for MoveList {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Move] {
+        &mut self.moves[..self.len]
     }
 }
 

@@ -1,0 +1,8 @@
+[package]
+name = "chess-core"
+version.workspace = true
+edition.workspace = true
+description = "Board representation, legal move generation and perft."
+
+[lints]
+workspace = true

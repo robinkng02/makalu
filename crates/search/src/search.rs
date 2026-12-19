@@ -1,0 +1,345 @@
+//! Iterative-deepening alpha-beta search (negamax) with quiescence search.
+//!
+//! Deliberately minimal: every enhancement (transposition table, move
+//! ordering, pruning, reductions) is added separately and must prove its
+//! value in an SPRT test.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use chess_core::movegen::{generate_all, generate_noisy};
+use chess_core::{Move, MoveList, Position};
+
+use crate::eval::evaluate;
+use crate::limits::{Deadlines, SearchLimits};
+use crate::score::{DRAW, INFINITY, MAX_PLY, Score, mated_in};
+
+/// Progress report after each completed iteration.
+#[derive(Debug)]
+pub struct SearchInfo<'a> {
+    pub depth: u32,
+    pub seldepth: usize,
+    pub score: Score,
+    pub nodes: u64,
+    pub elapsed: Duration,
+    pub pv: &'a [Move],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SearchResult {
+    /// `Move::NULL` if the root position has no legal moves.
+    pub best_move: Move,
+    pub score: Score,
+    /// Last fully completed depth.
+    pub depth: u32,
+    pub nodes: u64,
+}
+
+/// How often (in nodes) the clock and stop flag are polled.
+const POLL_INTERVAL: u64 = 1024;
+
+/// Searches `pos` within `limits`.
+///
+/// `history` holds the hashes of all game positions before `pos` (oldest
+/// first) for repetition detection. Setting `stop` aborts the search; the
+/// result of the last completed iteration is returned.
+pub fn search(
+    pos: &Position,
+    history: &[u64],
+    limits: &SearchLimits,
+    stop: &AtomicBool,
+    mut report: impl FnMut(&SearchInfo),
+) -> SearchResult {
+    let mut searcher = Searcher {
+        stop,
+        node_limit: limits.nodes.unwrap_or(u64::MAX),
+        deadlines: limits.deadlines(pos.side_to_move()),
+        start: Instant::now(),
+        nodes: 0,
+        seldepth: 0,
+        aborted: false,
+        history: Vec::with_capacity(history.len() + MAX_PLY),
+        pv: PvTable::new(),
+    };
+    searcher.history.extend_from_slice(history);
+
+    let mut root_moves = MoveList::new();
+    generate_all(pos, &mut root_moves);
+    let mut result = SearchResult {
+        best_move: root_moves.first().copied().unwrap_or(Move::NULL),
+        score: if root_moves.is_empty() && pos.in_check() {
+            mated_in(0)
+        } else {
+            DRAW
+        },
+        depth: 0,
+        nodes: 0,
+    };
+    if root_moves.is_empty() {
+        return result;
+    }
+
+    let max_depth = limits
+        .depth
+        .unwrap_or(MAX_PLY as u32 - 1)
+        .clamp(1, MAX_PLY as u32 - 1);
+    for depth in 1..=max_depth {
+        // Search the previous best move first: it keeps the best line stable
+        // and makes alpha-beta cut off more.
+        if let Some(i) = root_moves.iter().position(|&m| m == result.best_move) {
+            root_moves[..=i].rotate_right(1);
+        }
+        searcher.seldepth = 0;
+        let score = searcher.root(pos, &root_moves, depth as i32);
+        if searcher.aborted {
+            break;
+        }
+        result = SearchResult {
+            best_move: searcher.pv.line(0)[0],
+            score,
+            depth,
+            nodes: searcher.nodes,
+        };
+        report(&SearchInfo {
+            depth,
+            seldepth: searcher.seldepth,
+            score,
+            nodes: searcher.nodes,
+            elapsed: searcher.start.elapsed(),
+            pv: searcher.pv.line(0),
+        });
+        if searcher.soft_limit_reached() {
+            break;
+        }
+    }
+    result.nodes = searcher.nodes;
+    result
+}
+
+struct Searcher<'a> {
+    stop: &'a AtomicBool,
+    node_limit: u64,
+    deadlines: Deadlines,
+    start: Instant,
+    nodes: u64,
+    seldepth: usize,
+    aborted: bool,
+    /// Hashes of game and search-path positions before the current node.
+    history: Vec<u64>,
+    pv: PvTable,
+}
+
+impl Searcher<'_> {
+    fn root(&mut self, pos: &Position, moves: &[Move], depth: i32) -> Score {
+        self.pv.clear(0);
+        self.nodes += 1;
+        let (mut alpha, beta) = (-INFINITY, INFINITY);
+        self.history.push(pos.hash());
+        for &mv in moves {
+            let mut child = *pos;
+            child.make_move(mv);
+            let score = -self.negamax(&child, depth - 1, 1, -beta, -alpha);
+            if self.aborted {
+                break;
+            }
+            if score > alpha {
+                alpha = score;
+                self.pv.update(0, mv);
+            }
+        }
+        self.history.pop();
+        alpha
+    }
+
+    fn negamax(
+        &mut self,
+        pos: &Position,
+        depth: i32,
+        ply: usize,
+        mut alpha: Score,
+        beta: Score,
+    ) -> Score {
+        // Before dropping into quiescence: a repetition reached by the last
+        // move of the main search must still be scored as a draw.
+        if self.is_repetition(pos) {
+            self.pv.clear(ply);
+            return DRAW;
+        }
+        if depth <= 0 {
+            return self.quiescence(pos, ply, alpha, beta);
+        }
+        self.pv.clear(ply);
+        if self.should_abort() {
+            return 0;
+        }
+        self.nodes += 1;
+
+        if ply >= MAX_PLY - 1 {
+            return evaluate(pos);
+        }
+
+        let mut moves = MoveList::new();
+        generate_all(pos, &mut moves);
+        if moves.is_empty() {
+            return if pos.in_check() { mated_in(ply) } else { DRAW };
+        }
+        // Checked after mate detection: checkmate on the 100th ply still counts.
+        if pos.halfmove_clock() >= 100 {
+            return DRAW;
+        }
+
+        let mut best = -INFINITY;
+        self.history.push(pos.hash());
+        for &mv in moves.iter() {
+            let mut child = *pos;
+            child.make_move(mv);
+            let score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
+            if self.aborted {
+                break;
+            }
+            if score > best {
+                best = score;
+                if score > alpha {
+                    alpha = score;
+                    self.pv.update(ply, mv);
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+        self.history.pop();
+        best
+    }
+
+    /// Resolves captures until the position is quiet, so the static
+    /// evaluation is never taken in the middle of an exchange.
+    fn quiescence(&mut self, pos: &Position, ply: usize, mut alpha: Score, beta: Score) -> Score {
+        self.pv.clear(ply);
+        if self.should_abort() {
+            return 0;
+        }
+        self.nodes += 1;
+        self.seldepth = self.seldepth.max(ply);
+        if ply >= MAX_PLY - 1 {
+            return evaluate(pos);
+        }
+
+        let in_check = pos.in_check();
+        let mut moves = MoveList::new();
+        let mut best;
+        if in_check {
+            // No stand-pat in check: every evasion must be considered.
+            generate_all(pos, &mut moves);
+            if moves.is_empty() {
+                return mated_in(ply);
+            }
+            best = -INFINITY;
+        } else {
+            best = evaluate(pos);
+            if best >= beta {
+                return best;
+            }
+            alpha = alpha.max(best);
+            generate_noisy(pos, &mut moves);
+        }
+
+        for &mv in moves.iter() {
+            let mut child = *pos;
+            child.make_move(mv);
+            let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
+            if self.aborted {
+                break;
+            }
+            if score > best {
+                best = score;
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Any earlier occurrence since the last irreversible move counts as a
+    /// draw (two-fold inside the search tree is sufficient and faster).
+    fn is_repetition(&self, pos: &Position) -> bool {
+        let window = usize::from(pos.halfmove_clock()).min(self.history.len());
+        self.history[self.history.len() - window..]
+            .iter()
+            .rev()
+            .skip(1)
+            .step_by(2)
+            .any(|&h| h == pos.hash())
+    }
+
+    #[inline(always)]
+    fn should_abort(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if self.nodes >= self.node_limit {
+            self.aborted = true;
+        } else if self.nodes.is_multiple_of(POLL_INTERVAL) {
+            let hard_expired = self
+                .deadlines
+                .hard
+                .is_some_and(|t| self.start.elapsed() >= t);
+            self.aborted = hard_expired || self.stop.load(Ordering::Relaxed);
+        }
+        self.aborted
+    }
+
+    fn soft_limit_reached(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+            || self.nodes >= self.node_limit
+            || self
+                .deadlines
+                .soft
+                .is_some_and(|t| self.start.elapsed() >= t)
+    }
+}
+
+/// Triangular principal-variation table.
+struct PvTable {
+    moves: Box<[[Move; MAX_PLY]; MAX_PLY]>,
+    len: [usize; MAX_PLY],
+}
+
+impl PvTable {
+    fn new() -> PvTable {
+        PvTable {
+            moves: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
+            len: [0; MAX_PLY],
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self, ply: usize) {
+        self.len[ply] = 0;
+    }
+
+    /// Sets the line at `ply` to `mv` followed by the line at `ply + 1`.
+    #[inline(always)]
+    fn update(&mut self, ply: usize, mv: Move) {
+        let child_len = if ply + 1 < MAX_PLY {
+            self.len[ply + 1]
+        } else {
+            0
+        };
+        let (head, tail) = self.moves.split_at_mut(ply + 1);
+        let line = &mut head[ply];
+        line[0] = mv;
+        if child_len > 0 {
+            line[1..=child_len].copy_from_slice(&tail[0][..child_len]);
+        }
+        self.len[ply] = child_len + 1;
+    }
+
+    fn line(&self, ply: usize) -> &[Move] {
+        &self.moves[ply][..self.len[ply]]
+    }
+}

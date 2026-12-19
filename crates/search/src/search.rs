@@ -11,7 +11,7 @@ use chess_core::{Move, MoveList, Position};
 
 use crate::eval::evaluate;
 use crate::limits::{Deadlines, SearchLimits};
-use crate::ordering::{MovePicker, score_move};
+use crate::ordering::{History, Killers, MovePicker, is_quiet, push_killer, score_move};
 use crate::score::{DRAW, INFINITY, MAX_PLY, Score, mated_in};
 use crate::tt::{Bound, TranspositionTable};
 
@@ -37,6 +37,8 @@ pub struct SearchResult {
     pub depth: u32,
     pub nodes: u64,
 }
+
+const NO_KILLERS: Killers = [Move::NULL; 2];
 
 /// How often (in nodes) the clock and stop flag are polled.
 const POLL_INTERVAL: u64 = 1024;
@@ -65,10 +67,12 @@ pub fn search(
         nodes: 0,
         seldepth: 0,
         aborted: false,
-        history: Vec::with_capacity(history.len() + MAX_PLY),
+        hash_stack: Vec::with_capacity(history.len() + MAX_PLY),
         pv: PvTable::new(),
+        killers: [[Move::NULL; 2]; MAX_PLY],
+        history: History::new(),
     };
-    searcher.history.extend_from_slice(history);
+    searcher.hash_stack.extend_from_slice(history);
 
     let mut root_moves = MoveList::new();
     generate_all(pos, &mut root_moves);
@@ -136,8 +140,11 @@ struct Searcher<'a> {
     seldepth: usize,
     aborted: bool,
     /// Hashes of game and search-path positions before the current node.
-    history: Vec<u64>,
+    hash_stack: Vec<u64>,
     pv: PvTable,
+    /// Per ply; fresh for every search.
+    killers: [Killers; MAX_PLY],
+    history: History,
 }
 
 impl Searcher<'_> {
@@ -145,7 +152,7 @@ impl Searcher<'_> {
         self.pv.clear(0);
         self.nodes += 1;
         let (mut alpha, beta) = (-INFINITY, INFINITY);
-        self.history.push(pos.hash());
+        self.hash_stack.push(pos.hash());
         for &mv in moves {
             let mut child = *pos;
             child.make_move(mv);
@@ -158,7 +165,7 @@ impl Searcher<'_> {
                 self.pv.update(0, mv);
             }
         }
-        self.history.pop();
+        self.hash_stack.pop();
         if !self.aborted {
             self.tt.store(
                 pos.hash(),
@@ -226,8 +233,10 @@ impl Searcher<'_> {
         let original_alpha = alpha;
         let mut best = -INFINITY;
         let mut best_move = Move::NULL;
-        self.history.push(pos.hash());
-        for mv in MovePicker::new(pos, moves, tt_move) {
+        let mut quiets_tried = MoveList::new();
+        self.hash_stack.push(pos.hash());
+        let picker = MovePicker::new(pos, moves, tt_move, &self.killers[ply], &self.history);
+        for mv in picker {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
@@ -241,12 +250,20 @@ impl Searcher<'_> {
                     best_move = mv;
                     self.pv.update(ply, mv);
                     if alpha >= beta {
+                        if is_quiet(mv) {
+                            push_killer(&mut self.killers[ply], mv);
+                            self.history
+                                .update(pos.side_to_move(), mv, &quiets_tried, depth);
+                        }
                         break;
                     }
                 }
             }
+            if is_quiet(mv) {
+                quiets_tried.push(mv);
+            }
         }
-        self.history.pop();
+        self.hash_stack.pop();
         if !self.aborted {
             let bound = if best >= beta {
                 Bound::Lower
@@ -293,7 +310,8 @@ impl Searcher<'_> {
             generate_noisy(pos, &mut moves);
         }
 
-        for mv in MovePicker::new(pos, moves, Move::NULL) {
+        let picker = MovePicker::new(pos, moves, Move::NULL, &NO_KILLERS, &self.history);
+        for mv in picker {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
@@ -316,8 +334,8 @@ impl Searcher<'_> {
     /// Any earlier occurrence since the last irreversible move counts as a
     /// draw (two-fold inside the search tree is sufficient and faster).
     fn is_repetition(&self, pos: &Position) -> bool {
-        let window = usize::from(pos.halfmove_clock()).min(self.history.len());
-        self.history[self.history.len() - window..]
+        let window = usize::from(pos.halfmove_clock()).min(self.hash_stack.len());
+        self.hash_stack[self.hash_stack.len() - window..]
             .iter()
             .rev()
             .skip(1)

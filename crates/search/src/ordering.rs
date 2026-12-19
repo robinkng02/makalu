@@ -5,15 +5,70 @@
 //!
 //! Current scheme: the transposition-table move first, then captures and
 //! promotions ordered by MVV-LVA (most valuable victim, then least valuable
-//! attacker), then quiet moves, then under-promotions.
+//! attacker), then the two killer moves of the ply, then the remaining quiet
+//! moves by history score, then under-promotions.
 
 use chess_core::moves::MAX_MOVES;
-use chess_core::{Move, MoveList, PieceType, Position};
+use chess_core::{Color, Move, MoveList, PieceType, Position};
 
 const TT_MOVE: i32 = i32::MAX;
 /// Noisy moves always sort above quiet moves.
 const NOISY_BASE: i32 = 1 << 20;
-const UNDERPROMOTION: i32 = -1;
+/// Killers sort below noisy moves and above any history score.
+const KILLER_BASE: i32 = 1 << 19;
+const UNDERPROMOTION: i32 = -NOISY_BASE;
+
+/// Bound of the history scores; the gravity update never leaves it.
+const MAX_HISTORY: i32 = 16_384;
+
+/// Butterfly history: how often a quiet move (by side, from, to) caused a
+/// beta cutoff, weighted by depth and decayed by failures.
+pub(crate) struct History(Box<[[[i16; 64]; 64]; 2]>);
+
+impl History {
+    pub(crate) fn new() -> History {
+        History(Box::new([[[0; 64]; 64]; 2]))
+    }
+
+    fn get(&self, side: Color, mv: Move) -> i32 {
+        i32::from(self.0[side.index()][mv.from().index()][mv.to().index()])
+    }
+
+    /// Rewards `best`, which caused a cutoff at `depth`, and penalises the
+    /// quiet moves searched before it.
+    pub(crate) fn update(&mut self, side: Color, best: Move, failed: &[Move], depth: i32) {
+        let bonus = (150 * depth).min(1_500);
+        self.apply(side, best, bonus);
+        for &mv in failed {
+            self.apply(side, mv, -bonus);
+        }
+    }
+
+    /// Gravity update: the closer an entry is to the bound, the smaller the
+    /// step towards it, so `|entry| <= MAX_HISTORY` always holds.
+    fn apply(&mut self, side: Color, mv: Move, bonus: i32) {
+        let entry = &mut self.0[side.index()][mv.from().index()][mv.to().index()];
+        let value = i32::from(*entry);
+        let value = value + bonus - value * bonus.abs() / MAX_HISTORY;
+        *entry = value as i16;
+    }
+}
+
+/// Quiet moves that recently caused a beta cutoff at the same ply.
+pub(crate) type Killers = [Move; 2];
+
+/// Records a quiet cutoff move as the newest killer.
+pub(crate) fn push_killer(killers: &mut Killers, mv: Move) {
+    if killers[0] != mv {
+        killers[1] = killers[0];
+        killers[0] = mv;
+    }
+}
+
+/// Moves that are neither captures nor promotions.
+pub(crate) const fn is_quiet(mv: Move) -> bool {
+    !mv.is_capture() && !mv.is_promotion()
+}
 
 /// Ordering value per piece type (pawn … king).
 const ORDER_VALUE: [i32; 6] = [1, 3, 3, 5, 9, 0];
@@ -28,13 +83,26 @@ pub(crate) struct MovePicker {
 
 impl MovePicker {
     /// `tt_move` (or `Move::NULL`) is searched first if it is in `moves`.
-    pub(crate) fn new(pos: &Position, moves: MoveList, tt_move: Move) -> MovePicker {
+    pub(crate) fn new(
+        pos: &Position,
+        moves: MoveList,
+        tt_move: Move,
+        killers: &Killers,
+        history: &History,
+    ) -> MovePicker {
+        let side = pos.side_to_move();
         let mut scores = [0; MAX_MOVES];
         for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
             *score = if mv == tt_move {
                 TT_MOVE
-            } else {
+            } else if !is_quiet(mv) {
                 score_move(pos, mv)
+            } else if mv == killers[0] {
+                KILLER_BASE + 1
+            } else if mv == killers[1] {
+                KILLER_BASE
+            } else {
+                history.get(side, mv)
             };
         }
         MovePicker {
@@ -100,6 +168,8 @@ mod tests {
     use super::*;
     use chess_core::movegen::legal_moves;
 
+    const NO_KILLERS: Killers = [Move::NULL; 2];
+
     #[test]
     fn picker_yields_every_move_once_in_score_order() {
         let pos = Position::from_fen(
@@ -107,7 +177,14 @@ mod tests {
         )
         .unwrap();
         let moves = legal_moves(&pos);
-        let picked: Vec<Move> = MovePicker::new(&pos, moves.clone(), Move::NULL).collect();
+        let picked: Vec<Move> = MovePicker::new(
+            &pos,
+            moves.clone(),
+            Move::NULL,
+            &NO_KILLERS,
+            &History::new(),
+        )
+        .collect();
         assert_eq!(picked.len(), moves.len());
         for mv in moves.iter() {
             assert!(picked.contains(mv));
@@ -120,7 +197,14 @@ mod tests {
     fn tt_move_comes_first() {
         let pos = Position::startpos();
         let tt_move = pos.parse_uci_move("g2g3", false).unwrap();
-        let first = MovePicker::new(&pos, legal_moves(&pos), tt_move).next();
+        let first = MovePicker::new(
+            &pos,
+            legal_moves(&pos),
+            tt_move,
+            &NO_KILLERS,
+            &History::new(),
+        )
+        .next();
         assert_eq!(first, Some(tt_move));
     }
 
@@ -132,5 +216,51 @@ mod tests {
         assert!(score("c4d5") > score("d1d5"));
         assert!(score("d1d5") > score("d1d2"));
         assert_eq!(score("d1d2"), 0);
+    }
+
+    #[test]
+    fn quiet_order_is_killers_then_history_below_captures() {
+        let pos = Position::from_fen("4k3/8/8/3r4/8/8/8/3QK3 w - - 0 1").unwrap();
+        let mv = |uci: &str| pos.parse_uci_move(uci, false).unwrap();
+        let mut history = History::new();
+        history.update(Color::White, mv("d1a4"), &[], 10);
+        let killers = [mv("d1h5"), mv("e1f2")];
+        let picked: Vec<Move> =
+            MovePicker::new(&pos, legal_moves(&pos), Move::NULL, &killers, &history).collect();
+        assert_eq!(
+            &picked[..4],
+            &[mv("d1d5"), mv("d1h5"), mv("e1f2"), mv("d1a4")]
+        );
+    }
+
+    #[test]
+    fn history_stays_bounded_and_rewards_and_penalises() {
+        let pos = Position::startpos();
+        let (good, bad) = (
+            pos.parse_uci_move("e2e4", false).unwrap(),
+            pos.parse_uci_move("a2a3", false).unwrap(),
+        );
+        let mut history = History::new();
+        for _ in 0..1_000 {
+            history.update(Color::White, good, &[bad], 20);
+        }
+        assert!((MAX_HISTORY - 1_500..=MAX_HISTORY).contains(&history.get(Color::White, good)));
+        assert!((-MAX_HISTORY..=-MAX_HISTORY + 1_500).contains(&history.get(Color::White, bad)));
+        assert_eq!(history.get(Color::Black, good), 0);
+    }
+
+    #[test]
+    fn killer_push_keeps_two_distinct_moves() {
+        let pos = Position::startpos();
+        let (a, b) = (
+            pos.parse_uci_move("e2e4", false).unwrap(),
+            pos.parse_uci_move("d2d4", false).unwrap(),
+        );
+        let mut killers = NO_KILLERS;
+        push_killer(&mut killers, a);
+        push_killer(&mut killers, a);
+        assert_eq!(killers, [a, Move::NULL]);
+        push_killer(&mut killers, b);
+        assert_eq!(killers, [b, a]);
     }
 }

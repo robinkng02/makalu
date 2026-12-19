@@ -24,11 +24,22 @@ Key design decisions:
 cargo test                                         # unit tests + shallow perft (debug, invariants on)
 cargo test --release -p chess-core -- --ignored    # full perft suite
 cargo build --release
-./target/release/engine bench                      # perft speed benchmark, fails on wrong counts
+./target/release/engine bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
+./target/release/engine perftbench                 # move generation benchmark, fails on wrong counts
 ./target/release/engine                            # UCI mode
 ```
 
 UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
+
+## Testing changes (SPRT)
+
+```sh
+./scripts/setup-tools.sh            # once: builds fastchess, downloads the opening book into tools/
+./scripts/sprt.py dev               # working tree vs. dev, gainer bounds [0, 5]
+./scripts/sprt.py main dev --elo0 -5 --elo1 0   # non-regression test between two revisions
+```
+
+Every change that affects playing strength is merged only after passing an SPRT test. The bench node count is a fingerprint of the search: it changes only when search behaviour changes, so commits that modify the search state it in the message (`Bench: <nodes>`).
 
 ## Git workflow
 

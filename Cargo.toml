@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/chess-core", "crates/engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# Tests run with moderate optimisation so perft suites finish quickly
+# while debug assertions (invariant checks) stay enabled.
+[profile.dev]
+opt-level = 1
+
+# The build script searches magic numbers; run it optimised in every profile.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3

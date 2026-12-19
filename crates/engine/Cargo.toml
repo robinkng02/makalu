@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 chess-core = { path = "../chess-core" }
+search = { path = "../search" }
 
 [lints]
 workspace = true

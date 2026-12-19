@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
-        None => match uci::Uci::default().run() {
+        None => match uci::Uci::new(std::io::stdout()).run(std::io::stdin().lock()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("I/O error: {e}");

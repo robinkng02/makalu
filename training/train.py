@@ -209,9 +209,11 @@ def main() -> None:
         with torch.no_grad():
             parts = validation.split(args.batch)
             val = sum(loss_of(net, part, args.wdl) * len(part) for part in parts) / held_out
+            # Waits for the GPU, so the time below is real.
+            val = val.item()
         secs = time.monotonic() - start
         print(
-            f"epoch {epoch:3}  train {total.item() / steps:.6f}  validation {val.item():.6f}"
+            f"epoch {epoch:3}  train {total.item() / steps:.6f}  validation {val:.6f}"
             f"  {steps * args.batch / secs / 1e6:.2f} M/s",
             flush=True,
         )

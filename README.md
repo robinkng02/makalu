@@ -33,6 +33,16 @@ cargo build --release
 
 UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
 
+## Training a network
+
+```sh
+python3 -m venv tools/venv && tools/venv/bin/pip install -r training/requirements.txt
+./target/release/kingster datagen data/NAME.bin 20000000 12 1    # positions, threads, seed
+tools/venv/bin/python training/train.py nets/NAME data/NAME.bin  # writes nets/NAME.nnue
+```
+
+All training data comes from Kingster's own self-play.
+
 ## Testing changes (SPRT)
 
 ```sh

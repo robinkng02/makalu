@@ -370,9 +370,8 @@ impl Searcher<'_> {
         let picker = MovePicker::new(pos, moves, tt_move, &self.killers[ply], &self.history);
         for (i, mv) in picker.enumerate() {
             // Late move pruning: near the horizon, give up once enough quiet
-            // moves have failed. Quiet moves come after all noisy ones, so
-            // nothing but quiets and under-promotions is left. A line that
-            // is being mated keeps looking for a defence.
+            // moves have failed. A line that is being mated keeps looking
+            // for a defence.
             if !pv_node
                 && !in_check
                 && depth <= LMP_MAX_DEPTH
@@ -380,7 +379,7 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && quiets_tried.len() >= lmp_threshold(depth)
             {
-                break;
+                continue;
             }
             let mut child = *pos;
             child.make_move(mv);
@@ -471,7 +470,9 @@ impl Searcher<'_> {
             generate_noisy(pos, &mut moves);
         }
 
-        let picker = MovePicker::new(pos, moves, Move::NULL, &NO_KILLERS, &self.history);
+        // Losing captures cannot beat standing pat; evasions are all searched.
+        let picker = MovePicker::new(pos, moves, Move::NULL, &NO_KILLERS, &self.history)
+            .skip_losing_captures(!in_check);
         for mv in picker {
             let mut child = *pos;
             child.make_move(mv);

@@ -6,14 +6,19 @@
 //! Current scheme: the transposition-table move first, then captures and
 //! promotions ordered by MVV-LVA (most valuable victim, then least valuable
 //! attacker), then the two killer moves of the ply, then the remaining quiet
-//! moves by history score, then under-promotions.
+//! moves by history score, then captures that lose material, then
+//! under-promotions.
 
 use chess_core::moves::MAX_MOVES;
 use chess_core::{Color, Move, MoveList, PieceType, Position};
 
+use crate::see::see_ge;
+
 const TT_MOVE: i32 = i32::MAX;
-/// Noisy moves always sort above quiet moves.
+/// Noisy moves sort above quiet moves unless they lose material.
 const NOISY_BASE: i32 = 1 << 20;
+/// Moves losing noisy moves below all quiets, but above under-promotions.
+const LOSING_PENALTY: i32 = 2 * NOISY_BASE;
 /// Killers sort below noisy moves and above any history score.
 const KILLER_BASE: i32 = 1 << 19;
 const UNDERPROMOTION: i32 = -NOISY_BASE;
@@ -74,22 +79,25 @@ pub(crate) const fn is_quiet(mv: Move) -> bool {
 const ORDER_VALUE: [i32; 6] = [1, 3, 3, 5, 9, 0];
 
 /// Hands out moves best-first, sorting lazily (selection sort): after a
-/// beta cutoff the remaining moves are never sorted.
-pub(crate) struct MovePicker {
+/// beta cutoff the remaining moves are never sorted. Whether a noisy move
+/// loses material is likewise only determined when its turn comes.
+pub(crate) struct MovePicker<'a> {
+    pos: &'a Position,
     moves: MoveList,
     scores: [i32; MAX_MOVES],
     next: usize,
+    skip_losing: bool,
 }
 
-impl MovePicker {
+impl<'a> MovePicker<'a> {
     /// `tt_move` (or `Move::NULL`) is searched first if it is in `moves`.
     pub(crate) fn new(
-        pos: &Position,
+        pos: &'a Position,
         moves: MoveList,
         tt_move: Move,
         killers: &Killers,
         history: &History,
-    ) -> MovePicker {
+    ) -> MovePicker<'a> {
         let side = pos.side_to_move();
         let mut scores = [0; MAX_MOVES];
         for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
@@ -106,31 +114,47 @@ impl MovePicker {
             };
         }
         MovePicker {
+            pos,
             moves,
             scores,
             next: 0,
+            skip_losing: false,
         }
+    }
+
+    /// Drops captures that lose material instead of handing them out last.
+    pub(crate) fn skip_losing_captures(mut self, skip: bool) -> MovePicker<'a> {
+        self.skip_losing = skip;
+        self
     }
 }
 
-impl Iterator for MovePicker {
+impl Iterator for MovePicker<'_> {
     type Item = Move;
 
     fn next(&mut self) -> Option<Move> {
         let len = self.moves.len();
-        if self.next >= len {
-            return None;
-        }
-        let mut best = self.next;
-        for i in self.next + 1..len {
-            if self.scores[i] > self.scores[best] {
-                best = i;
+        while self.next < len {
+            let mut best = self.next;
+            for i in self.next + 1..len {
+                if self.scores[i] > self.scores[best] {
+                    best = i;
+                }
+            }
+            let (mv, score) = (self.moves[best], self.scores[best]);
+            let losing = (NOISY_BASE..TT_MOVE).contains(&score) && !see_ge(self.pos, mv, 0);
+            if losing && !self.skip_losing {
+                self.scores[best] -= LOSING_PENALTY;
+                continue;
+            }
+            self.moves.swap(self.next, best);
+            self.scores.swap(self.next, best);
+            self.next += 1;
+            if !losing {
+                return Some(mv);
             }
         }
-        self.moves.swap(self.next, best);
-        self.scores.swap(self.next, best);
-        self.next += 1;
-        Some(self.moves[self.next - 1])
+        None
     }
 }
 
@@ -171,7 +195,7 @@ mod tests {
     const NO_KILLERS: Killers = [Move::NULL; 2];
 
     #[test]
-    fn picker_yields_every_move_once_in_score_order() {
+    fn picker_yields_every_move_once_and_losing_captures_last() {
         let pos = Position::from_fen(
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
         )
@@ -189,8 +213,21 @@ mod tests {
         for mv in moves.iter() {
             assert!(picked.contains(mv));
         }
-        let scores: Vec<i32> = picked.iter().map(|&m| score_move(&pos, m)).collect();
+        let scores: Vec<i32> = picked
+            .iter()
+            .map(|&m| {
+                let losing = !is_quiet(m) && !see_ge(&pos, m, 0);
+                score_move(&pos, m) - if losing { LOSING_PENALTY } else { 0 }
+            })
+            .collect();
         assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+        assert!(scores.last().unwrap() < &0);
+
+        let winning = scores.iter().filter(|&&s| s >= 0).count();
+        let kept = MovePicker::new(&pos, moves, Move::NULL, &NO_KILLERS, &History::new())
+            .skip_losing_captures(true)
+            .count();
+        assert_eq!(kept, winning);
     }
 
     #[test]

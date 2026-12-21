@@ -6,6 +6,7 @@ pub mod limits;
 mod ordering;
 pub mod score;
 mod search;
+mod see;
 pub mod tt;
 
 pub use limits::SearchLimits;

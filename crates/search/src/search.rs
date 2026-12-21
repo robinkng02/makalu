@@ -47,6 +47,12 @@ const NULL_MOVE_MIN_DEPTH: i32 = 3;
 const RFP_MAX_DEPTH: i32 = 6;
 const RFP_MARGIN: Score = 80;
 
+/// Late move pruning: maximum depth, and quiet moves searched before giving up.
+const LMP_MAX_DEPTH: i32 = 5;
+const fn lmp_threshold(depth: i32) -> usize {
+    (3 + depth * depth) as usize
+}
+
 /// Late move reductions apply from this depth and (0-based) move index on.
 const LMR_MIN_DEPTH: i32 = 3;
 const LMR_MIN_MOVES: usize = 3;
@@ -363,6 +369,19 @@ impl Searcher<'_> {
         self.hash_stack.push(pos.hash());
         let picker = MovePicker::new(pos, moves, tt_move, &self.killers[ply], &self.history);
         for (i, mv) in picker.enumerate() {
+            // Late move pruning: near the horizon, give up once enough quiet
+            // moves have failed. Quiet moves come after all noisy ones, so
+            // nothing but quiets and under-promotions is left. A line that
+            // is being mated keeps looking for a defence.
+            if !pv_node
+                && !in_check
+                && depth <= LMP_MAX_DEPTH
+                && best > -MATE_BOUND
+                && is_quiet(mv)
+                && quiets_tried.len() >= lmp_threshold(depth)
+            {
+                break;
+            }
             let mut child = *pos;
             child.make_move(mv);
             self.played[ply] = mv;

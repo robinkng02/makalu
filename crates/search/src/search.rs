@@ -43,6 +43,30 @@ const NO_KILLERS: Killers = [Move::NULL; 2];
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
+/// Late move reductions apply from this depth and (0-based) move index on.
+const LMR_MIN_DEPTH: i32 = 3;
+const LMR_MIN_MOVES: usize = 3;
+
+/// Late move reductions in plies, growing logarithmically with depth and
+/// move index.
+struct Reductions([[u8; 64]; 64]);
+
+impl Reductions {
+    fn new() -> Reductions {
+        let mut table = [[0; 64]; 64];
+        for (depth, row) in table.iter_mut().enumerate().skip(1) {
+            for (index, entry) in row.iter_mut().enumerate().skip(1) {
+                *entry = (0.75 + (depth as f64).ln() * (index as f64).ln() / 2.25) as u8;
+            }
+        }
+        Reductions(table)
+    }
+
+    fn get(&self, depth: i32, index: usize) -> i32 {
+        i32::from(self.0[depth.clamp(0, 63) as usize][index.min(63)])
+    }
+}
+
 /// Whether the side to move has a piece other than pawns and king.
 fn has_non_pawn_material(pos: &Position) -> bool {
     let pawns_and_kings = pos.pieces(PieceType::Pawn) | pos.pieces(PieceType::King);
@@ -81,6 +105,7 @@ pub fn search(
         killers: [[Move::NULL; 2]; MAX_PLY],
         history: History::new(),
         played: [Move::NULL; MAX_PLY],
+        reductions: Reductions::new(),
     };
     searcher.hash_stack.extend_from_slice(history);
 
@@ -158,6 +183,7 @@ struct Searcher<'a> {
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
+    reductions: Reductions,
 }
 
 impl Searcher<'_> {
@@ -170,7 +196,7 @@ impl Searcher<'_> {
             let mut child = *pos;
             child.make_move(mv);
             self.played[0] = mv;
-            let score = self.search_child(&child, depth - 1, 1, alpha, beta, i == 0);
+            let score = self.search_child(&child, depth - 1, 1, alpha, beta, (i > 0).then_some(0));
             if self.aborted {
                 break;
             }
@@ -196,6 +222,10 @@ impl Searcher<'_> {
     /// Principal variation search: the first move gets the full window, the
     /// rest a null window that only proves they are no better. A move that
     /// beats alpha anyway is searched again with the full window.
+    ///
+    /// `late` is `None` for the first move, otherwise the late move
+    /// reduction. A reduced move that beats alpha is first verified at full
+    /// depth.
     /// Returns the score from the parent's point of view.
     fn search_child(
         &mut self,
@@ -204,12 +234,15 @@ impl Searcher<'_> {
         ply: usize,
         alpha: Score,
         beta: Score,
-        first: bool,
+        late: Option<i32>,
     ) -> Score {
-        if first {
+        let Some(reduction) = late else {
             return -self.negamax(child, depth, ply, -beta, -alpha);
+        };
+        let mut score = -self.negamax(child, depth - reduction, ply, -alpha - 1, -alpha);
+        if reduction > 0 && score > alpha && !self.aborted {
+            score = -self.negamax(child, depth, ply, -alpha - 1, -alpha);
         }
-        let score = -self.negamax(child, depth, ply, -alpha - 1, -alpha);
         if score > alpha && score < beta && !self.aborted {
             -self.negamax(child, depth, ply, -beta, -alpha)
         } else {
@@ -311,7 +344,22 @@ impl Searcher<'_> {
             let mut child = *pos;
             child.make_move(mv);
             self.played[ply] = mv;
-            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, i == 0);
+            // Late move reduction: with good ordering, late quiet moves
+            // rarely matter. Checks and evasions are never reduced.
+            let reduction = if i >= LMR_MIN_MOVES
+                && depth >= LMR_MIN_DEPTH
+                && is_quiet(mv)
+                && !in_check
+                && !child.in_check()
+            {
+                let reduction = self.reductions.get(depth, i) - i32::from(pv_node);
+                // Leave at least one ply, so it never drops into quiescence.
+                reduction.clamp(0, depth - 2)
+            } else {
+                0
+            };
+            let late = (i > 0).then_some(reduction);
+            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late);
             if self.aborted {
                 break;
             }

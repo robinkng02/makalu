@@ -4,7 +4,6 @@ use std::sync::atomic::AtomicBool;
 
 use chess_core::movegen::legal_moves;
 use chess_core::{Color, Move, Position};
-use search::eval::is_insufficient_material;
 use search::score::is_mate;
 use search::{SearchLimits, TranspositionTable};
 
@@ -133,7 +132,7 @@ fn game_over(pos: &Position, history: &[u64]) -> Option<Outcome> {
         .count();
     let draw = repetitions >= 2
         || pos.halfmove_clock() >= 100
-        || is_insufficient_material(pos)
+        || pos.is_insufficient_material()
         || history.len() >= MAX_GAME_PLIES;
     draw.then_some(Outcome::Draw)
 }

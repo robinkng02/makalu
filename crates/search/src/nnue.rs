@@ -1,0 +1,342 @@
+//! Neural network evaluation: (768 -> 256) x 2 -> 1 with SCReLU activation.
+//!
+//! The 768 inputs are piece type x own/opponent x square. The first layer
+//! ("accumulator") sees the board once from each colour's side. Since a move
+//! only changes a few inputs, accumulators are updated from a similar
+//! position instead of being computed from scratch.
+//!
+//! The network is trained by `training/train.py`, which also defines the
+//! file format and contains an integer reference of the inference.
+
+use std::sync::LazyLock;
+
+use chess_core::{Bitboard, Color, PieceType, Position};
+
+use crate::score::{DRAW, MATE_BOUND, MAX_PLY, Score};
+
+const INPUTS: usize = 768;
+const HIDDEN: usize = 256;
+
+/// Quantisation factors of the first layer and of the output weights.
+const QA: i32 = 255;
+const QB: i32 = 64;
+
+static FILE: &[u8] = include_bytes!("../kingster.nnue");
+static NETWORK: LazyLock<Box<Network>> = LazyLock::new(|| Network::parse(FILE));
+
+struct Network {
+    feature_weights: [[i16; HIDDEN]; INPUTS],
+    feature_biases: [i16; HIDDEN],
+    /// First the side to move's half, then the opponent's.
+    output_weights: [[i16; HIDDEN]; 2],
+    output_bias: i32,
+    scale: i32,
+}
+
+impl Network {
+    /// The file is part of the binary, so a malformed one is a build error
+    /// in spirit; tests catch it.
+    fn parse(file: &[u8]) -> Box<Network> {
+        let (header, body) = file.split_at(16);
+        assert_eq!(&header[..8], b"KNNUE001", "unknown network format");
+        let u32_at = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+        assert_eq!(u32_at(8) as usize, HIDDEN, "unexpected layer size");
+
+        let shorts = INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN;
+        assert_eq!(body.len(), 2 * shorts + 4, "unexpected network size");
+        let (weights, bias) = body.split_at(2 * shorts);
+        let mut weights = weights
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&bytes| i16::from_le_bytes(bytes));
+
+        let mut net = Box::new(Network {
+            feature_weights: [[0; HIDDEN]; INPUTS],
+            feature_biases: [0; HIDDEN],
+            output_weights: [[0; HIDDEN]; 2],
+            output_bias: i32::from_le_bytes(bias.try_into().unwrap()),
+            scale: u32_at(12) as i32,
+        });
+        let Network {
+            feature_weights,
+            feature_biases,
+            output_weights,
+            ..
+        } = &mut *net;
+        let targets = feature_weights
+            .as_flattened_mut()
+            .iter_mut()
+            .chain(feature_biases)
+            .chain(output_weights.as_flattened_mut());
+        for (target, weight) in targets.zip(&mut weights) {
+            *target = weight;
+        }
+        net
+    }
+
+    fn output(&self, own: &Half, other: &Half) -> Score {
+        let sum = screlu_dot(own, &self.output_weights[0])
+            .wrapping_add(screlu_dot(other, &self.output_weights[1]));
+        let logit = i64::from(sum / QA + self.output_bias);
+        (logit * i64::from(self.scale) / i64::from(QA * QB)) as Score
+    }
+}
+
+type Half = [i16; HIDDEN];
+
+/// Sum of `clamp(x, 0, QA)^2 * w`.
+///
+/// Written so the compiler vectorises it: `|w| <= 127`, so the first product
+/// fits 16 bits. Partial sums may wrap, the total fits.
+fn screlu_dot(values: &Half, weights: &Half) -> i32 {
+    values.iter().zip(weights).fold(0i32, |sum, (&x, &w)| {
+        let x = x.clamp(0, QA as i16);
+        sum.wrapping_add(i32::from(x.wrapping_mul(w)) * i32::from(x))
+    })
+}
+
+/// Input index of a piece as seen from `view`'s side of the board.
+fn feature(view: Color, color: Color, piece: PieceType, square: usize) -> usize {
+    let plane = piece.index() + if color == view { 0 } else { 6 };
+    let square = if view == Color::White {
+        square
+    } else {
+        square ^ 56
+    };
+    64 * plane + square
+}
+
+/// First-layer output for both colours, with the pieces it was built from.
+#[derive(Clone)]
+struct Accumulator {
+    halves: [Half; 2],
+    pieces: Pieces,
+}
+
+type Pieces = [[Bitboard; 6]; 2];
+
+fn pieces_of(pos: &Position) -> Pieces {
+    Color::ALL.map(|color| PieceType::ALL.map(|piece| pos.pieces_of(color, piece)))
+}
+
+fn difference(a: &Pieces, b: &Pieces) -> u32 {
+    a.as_flattened()
+        .iter()
+        .zip(b.as_flattened())
+        .map(|(&a, &b)| (a ^ b).count())
+        .sum()
+}
+
+/// Changed pieces between two positions: (colour, type, square).
+type Change = (Color, PieceType, u8);
+
+/// Splits the difference into removed and added pieces. Both lists fit,
+/// since each position has at most 32 pieces.
+struct Changes {
+    lists: [[Change; 32]; 2],
+    lens: [usize; 2],
+}
+
+impl Changes {
+    fn between(old: &Pieces, new: &Pieces) -> Changes {
+        let mut changes = Changes {
+            lists: [[(Color::White, PieceType::Pawn, 0); 32]; 2],
+            lens: [0; 2],
+        };
+        for color in Color::ALL {
+            for piece in PieceType::ALL {
+                let old = old[color.index()][piece.index()];
+                let new = new[color.index()][piece.index()];
+                for (list, squares) in [old & !new, new & !old].into_iter().enumerate() {
+                    for square in squares {
+                        changes.lists[list][changes.lens[list]] = (color, piece, square as u8);
+                        changes.lens[list] += 1;
+                    }
+                }
+            }
+        }
+        changes
+    }
+
+    fn removed(&self) -> &[Change] {
+        &self.lists[0][..self.lens[0]]
+    }
+
+    fn added(&self) -> &[Change] {
+        &self.lists[1][..self.lens[1]]
+    }
+}
+
+/// Writes `base` with the given changes applied to `target`. The two usual
+/// cases, a plain move and a capture, take a single pass over the layer.
+fn apply(net: &Network, view: Color, base: &Half, changes: &Changes, target: &mut Half) {
+    let weights = |&(color, piece, square): &Change| {
+        &net.feature_weights[feature(view, color, piece, usize::from(square))]
+    };
+    match (changes.removed(), changes.added()) {
+        ([from], [to]) => {
+            let (from, to) = (weights(from), weights(to));
+            for i in 0..HIDDEN {
+                target[i] = base[i].wrapping_add(to[i]).wrapping_sub(from[i]);
+            }
+        }
+        ([from, captured], [to]) => {
+            let (from, captured, to) = (weights(from), weights(captured), weights(to));
+            for i in 0..HIDDEN {
+                target[i] = base[i]
+                    .wrapping_add(to[i])
+                    .wrapping_sub(from[i])
+                    .wrapping_sub(captured[i]);
+            }
+        }
+        (removed, added) => {
+            *target = *base;
+            for change in removed {
+                for (value, weight) in target.iter_mut().zip(weights(change)) {
+                    *value = value.wrapping_sub(*weight);
+                }
+            }
+            for change in added {
+                for (value, weight) in target.iter_mut().zip(weights(change)) {
+                    *value = value.wrapping_add(*weight);
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates positions of a search tree, reusing earlier accumulators.
+///
+/// One accumulator is kept per ply. Whatever position it belongs to, it is a
+/// valid starting point, because updates are derived from the actual piece
+/// difference. So nothing ever needs to be invalidated.
+pub struct Evaluator {
+    net: &'static Network,
+    stack: Box<[Accumulator]>,
+}
+
+impl Evaluator {
+    pub fn new() -> Evaluator {
+        let net: &Network = &NETWORK;
+        let empty = Accumulator {
+            halves: [net.feature_biases; 2],
+            pieces: [[Bitboard::EMPTY; 6]; 2],
+        };
+        Evaluator {
+            net,
+            stack: vec![empty; MAX_PLY].into_boxed_slice(),
+        }
+    }
+
+    /// Static evaluation in centipawns from the side to move's point of view.
+    pub fn evaluate(&mut self, pos: &Position, ply: usize) -> Score {
+        if pos.is_insufficient_material() {
+            return DRAW;
+        }
+        let pieces = pieces_of(pos);
+        // The parent is usually closest, but it may not have been evaluated
+        // on this path; then a sibling or grandparent can be closer.
+        let base = (ply.saturating_sub(2)..=ply)
+            .min_by_key(|&p| difference(&self.stack[p].pieces, &pieces))
+            .expect("range is not empty");
+        let changes = Changes::between(&self.stack[base].pieces, &pieces);
+        if base == ply {
+            // Rare enough (siblings) that a copy of the old values is fine.
+            let old = self.stack[ply].halves;
+            for view in Color::ALL {
+                let target = &mut self.stack[ply].halves[view.index()];
+                apply(self.net, view, &old[view.index()], &changes, target);
+            }
+        } else {
+            let (before, rest) = self.stack.split_at_mut(ply);
+            for view in Color::ALL {
+                let i = view.index();
+                let target = &mut rest[0].halves[i];
+                apply(self.net, view, &before[base].halves[i], &changes, target);
+            }
+        }
+        let accumulator = &mut self.stack[ply];
+        accumulator.pieces = pieces;
+
+        let us = pos.side_to_move();
+        let score = self.net.output(
+            &accumulator.halves[us.index()],
+            &accumulator.halves[(!us).index()],
+        );
+        score.clamp(1 - MATE_BOUND, MATE_BOUND - 1)
+    }
+}
+
+impl Default for Evaluator {
+    fn default() -> Evaluator {
+        Evaluator::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chess_core::movegen::legal_moves;
+
+    fn fresh(pos: &Position) -> Score {
+        Evaluator::new().evaluate(pos, 0)
+    }
+
+    /// Walks the tree and leaves out some evaluations, as the search does.
+    fn walk(evaluator: &mut Evaluator, pos: &Position, ply: usize, depth: u32, count: &mut u32) {
+        *count += 1;
+        if !count.is_multiple_of(3) {
+            assert_eq!(evaluator.evaluate(pos, ply), fresh(pos), "{pos}");
+        }
+        if depth > 0 {
+            for &mv in legal_moves(pos).iter() {
+                let mut child = *pos;
+                child.make_move(mv);
+                walk(evaluator, &child, ply + 1, depth - 1, count);
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_updates_match_fresh_evaluation() {
+        // Castling, en passant, promotions and Chess960 castling.
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "bqnb1rkr/pp3ppp/3ppn2/2p5/5P2/P2P4/NPP1P1PP/BQ1BNRKR w HFhf - 2 9",
+        ];
+        // One evaluator for all: leftovers of other positions must not matter.
+        let mut evaluator = Evaluator::new();
+        let mut count = 0;
+        for fen in fens {
+            let pos = Position::from_fen(fen).unwrap();
+            walk(&mut evaluator, &pos, 0, 2, &mut count);
+        }
+        assert!(count > 3_000, "{count}");
+    }
+
+    #[test]
+    fn colour_symmetry() {
+        let white = "r3k2r/8/2n5/8/8/5N2/PP6/R3K3 w - - 0 1";
+        let black = "r3k3/pp6/5n2/8/8/2N5/8/R3K2R b - - 0 1";
+        let eval = |fen| fresh(&Position::from_fen(fen).unwrap());
+        assert_eq!(eval(white), eval(black));
+    }
+
+    #[test]
+    fn network_knows_material() {
+        let eval = |fen| fresh(&Position::from_fen(fen).unwrap());
+        let start = eval("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        assert!(start.abs() < 100, "{start}");
+        let queen_up = eval("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        assert!(queen_up > 400, "{queen_up}");
+    }
+
+    #[test]
+    fn insufficient_material_is_a_draw() {
+        let pos = Position::from_fen("4k3/8/8/8/8/8/8/2B1K3 w - - 0 1").unwrap();
+        assert_eq!(fresh(&pos), DRAW);
+    }
+}

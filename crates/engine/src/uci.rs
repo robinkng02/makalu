@@ -122,7 +122,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 None
             }
             "eval" => {
-                let eval = search::eval::evaluate(&self.position);
+                let eval = search::nnue::Evaluator::new().evaluate(&self.position, 0);
                 self.send(format_args!(
                     "info string static eval {eval} cp (side to move)"
                 ))?;

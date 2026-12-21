@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use chess_core::movegen::{generate_all, generate_noisy};
 use chess_core::{Move, MoveList, PieceType, Position};
 
-use crate::eval::evaluate;
 use crate::limits::{Deadlines, SearchLimits};
+use crate::nnue::Evaluator;
 use crate::ordering::{History, Killers, MovePicker, is_quiet, push_killer, score_move};
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::tt::{Bound, TranspositionTable};
@@ -116,6 +116,7 @@ pub fn search(
         history: History::new(),
         played: [Move::NULL; MAX_PLY],
         reductions: Reductions::new(),
+        evaluator: Evaluator::new(),
     };
     searcher.hash_stack.extend_from_slice(history);
 
@@ -194,6 +195,7 @@ struct Searcher<'a> {
     /// null move.
     played: [Move; MAX_PLY],
     reductions: Reductions,
+    evaluator: Evaluator,
 }
 
 impl Searcher<'_> {
@@ -290,7 +292,7 @@ impl Searcher<'_> {
         self.nodes += 1;
 
         if ply >= MAX_PLY - 1 {
-            return evaluate(pos);
+            return self.evaluator.evaluate(pos, ply);
         }
 
         let mut tt_move = Move::NULL;
@@ -312,7 +314,7 @@ impl Searcher<'_> {
         let static_eval = if pv_node || in_check {
             -INFINITY
         } else {
-            evaluate(pos)
+            self.evaluator.evaluate(pos, ply)
         };
 
         // Reverse futility pruning: near the horizon, a position this far
@@ -448,7 +450,7 @@ impl Searcher<'_> {
         self.nodes += 1;
         self.seldepth = self.seldepth.max(ply);
         if ply >= MAX_PLY - 1 {
-            return evaluate(pos);
+            return self.evaluator.evaluate(pos, ply);
         }
 
         let in_check = pos.in_check();
@@ -462,7 +464,7 @@ impl Searcher<'_> {
             }
             best = -INFINITY;
         } else {
-            best = evaluate(pos);
+            best = self.evaluator.evaluate(pos, ply);
             if best >= beta {
                 return best;
             }

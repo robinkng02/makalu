@@ -7,7 +7,7 @@ Kingster is a UCI chess engine (standard chess and Chess960), written in Rust.
 | Crate | Purpose |
 |---|---|
 | `crates/chess-core` | Rules: types, bitboards, attack tables, position, legal move generation, FEN, perft |
-| `crates/search` | Search, evaluation, time management (no I/O) |
+| `crates/search` | Search, neural network evaluation (`kingster.nnue`), time management (no I/O) |
 | `crates/datagen` | Self-play training data for the evaluation network |
 | `crates/engine` | Binary `kingster`: UCI protocol (search on its own thread), benchmark |
 
@@ -40,6 +40,8 @@ python3 -m venv tools/venv && tools/venv/bin/pip install -r training/requirement
 ./target/release/kingster datagen data/NAME.bin 20000000 12 1    # positions, threads, seed
 tools/venv/bin/python training/train.py nets/NAME data/NAME.bin  # writes nets/NAME.nnue
 ```
+
+To use a network, copy it to `crates/search/kingster.nnue` and rebuild; it is embedded in the binary.
 
 All training data comes from Kingster's own self-play.
 

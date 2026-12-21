@@ -43,6 +43,10 @@ const NO_KILLERS: Killers = [Move::NULL; 2];
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
+/// Reverse futility pruning: maximum depth and margin per ply of depth.
+const RFP_MAX_DEPTH: i32 = 6;
+const RFP_MARGIN: Score = 80;
+
 /// Late move reductions apply from this depth and (0-based) move index on.
 const LMR_MIN_DEPTH: i32 = 3;
 const LMR_MIN_MOVES: usize = 3;
@@ -297,16 +301,34 @@ impl Searcher<'_> {
             }
         }
 
+        let pv_node = beta - alpha > 1;
+        // Only the pruning below needs it, which skips these nodes.
+        let static_eval = if pv_node || in_check {
+            -INFINITY
+        } else {
+            evaluate(pos)
+        };
+
+        // Reverse futility pruning: near the horizon, a position this far
+        // above beta is not going to drop below it.
+        if !pv_node
+            && !in_check
+            && depth <= RFP_MAX_DEPTH
+            && beta.abs() < MATE_BOUND
+            && static_eval - RFP_MARGIN * depth >= beta
+        {
+            return static_eval;
+        }
+
         // Null-move pruning: if the opponent cannot punish passing, a real
         // move would almost certainly fail high as well. Unsound in
         // zugzwang, which mostly arises with only pawns left.
-        let pv_node = beta - alpha > 1;
         if !pv_node
             && !in_check
             && depth >= NULL_MOVE_MIN_DEPTH
             && !self.played[ply - 1].is_null()
             && has_non_pawn_material(pos)
-            && evaluate(pos) >= beta
+            && static_eval >= beta
         {
             let reduction = 3 + depth / 4;
             let mut child = *pos;

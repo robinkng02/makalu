@@ -95,12 +95,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--elo1", type=float, default=5.0)
     parser.add_argument("--rounds", type=int, default=20_000, help="upper bound on game pairs")
     parser.add_argument("--concurrency", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    parser.add_argument("--allow-battery", action="store_true", help="run without a power supply")
     parser.add_argument("--book", type=Path, default=DEFAULT_BOOK)
     return parser.parse_args()
 
 
+def on_battery() -> bool:
+    if sys.platform != "darwin":
+        return False
+    status = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True)
+    return "Battery Power" in status.stdout
+
+
 def main() -> int:
     args = parse_args()
+    if on_battery() and not args.allow_battery:
+        sys.exit("running on battery: plug in, or pass --allow-battery")
     if not FASTCHESS.exists():
         sys.exit("fastchess not found: run scripts/setup-tools.sh first")
     if not args.book.exists():

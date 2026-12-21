@@ -145,7 +145,7 @@ fn relative(color: Color, sq: Square) -> usize {
 }
 
 /// No side can force mate: kings plus at most one minor piece each.
-fn is_insufficient_material(pos: &Position) -> bool {
+pub fn is_insufficient_material(pos: &Position) -> bool {
     let heavy =
         pos.pieces(PieceType::Pawn) | pos.pieces(PieceType::Rook) | pos.pieces(PieceType::Queen);
     if heavy.any() {

@@ -7,10 +7,19 @@ name = "chess-core"
 version = "0.1.0"
 
 [[package]]
+name = "datagen"
+version = "0.1.0"
+dependencies = [
+ "chess-core",
+ "search",
+]
+
+[[package]]
 name = "engine"
 version = "0.1.0"
 dependencies = [
  "chess-core",
+ "datagen",
  "search",
 ]
 

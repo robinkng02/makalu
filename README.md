@@ -8,6 +8,7 @@ Kingster is a UCI chess engine (standard chess and Chess960), written in Rust.
 |---|---|
 | `crates/chess-core` | Rules: types, bitboards, attack tables, position, legal move generation, FEN, perft |
 | `crates/search` | Search, evaluation, time management (no I/O) |
+| `crates/datagen` | Self-play training data for the evaluation network |
 | `crates/engine` | Binary `kingster`: UCI protocol (search on its own thread), benchmark |
 
 `chess-core/build.rs` generates the magic-bitboard and square-relation tables at build time, so there is no runtime initialisation and no global mutable state.
@@ -26,6 +27,7 @@ cargo test --release -p chess-core -- --ignored    # full perft suite
 cargo build --release
 ./target/release/kingster bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
 ./target/release/kingster perftbench                 # move generation benchmark, fails on wrong counts
+./target/release/kingster datagen <file> <positions> [threads] [seed]   # self-play training data
 ./target/release/kingster                            # UCI mode
 ```
 

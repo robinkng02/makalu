@@ -18,9 +18,11 @@
 *.pgn
 *.zst
 *.nnue
+!/crates/search/kingster.nnue
 /data/
 /nets/
 /logs/
 
 # Test tooling, engine builds and match results (see scripts/)
 /tools/
+__pycache__/

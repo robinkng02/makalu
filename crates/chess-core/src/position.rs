@@ -133,6 +133,20 @@ impl Position {
         self.hash
     }
 
+    /// No side can force mate: kings plus at most one minor piece each.
+    pub fn is_insufficient_material(&self) -> bool {
+        let heavy = self.pieces(PieceType::Pawn)
+            | self.pieces(PieceType::Rook)
+            | self.pieces(PieceType::Queen);
+        if heavy.any() {
+            return false;
+        }
+        let minors = self.pieces(PieceType::Knight) | self.pieces(PieceType::Bishop);
+        Color::ALL
+            .iter()
+            .all(|&c| !(minors & self.color(c)).more_than_one())
+    }
+
     // ----- Attack queries --------------------------------------------------
 
     /// All pieces of both colours attacking `sq`, given occupancy `occupied`.
@@ -413,6 +427,16 @@ impl fmt::Debug for Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insufficient_material() {
+        let insufficient = |fen| Position::from_fen(fen).unwrap().is_insufficient_material();
+        assert!(insufficient("8/8/4k3/8/8/8/8/4K3 w - - 0 1"));
+        assert!(insufficient("8/8/4k3/8/8/2N5/8/4K3 w - - 0 1"));
+        assert!(insufficient("8/8/4k3/5b2/8/2N5/8/4K3 w - - 0 1"));
+        assert!(!insufficient("8/8/4k3/8/8/2N5/3P4/4K3 w - - 0 1"));
+        assert!(!insufficient("8/8/4k3/8/8/2N5/3B4/4K3 w - - 0 1"));
+    }
 
     #[test]
     fn null_move_passes_turn_and_clears_en_passant() {

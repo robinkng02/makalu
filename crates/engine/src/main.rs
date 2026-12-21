@@ -3,13 +3,15 @@
 //! - no arguments: UCI on stdin/stdout
 //! - `bench [depth]`: fixed-depth search benchmark (node-count fingerprint + nps)
 //! - `perftbench`: move generation benchmark, non-zero exit on wrong counts
+//! - `datagen <file> <positions> [threads] [seed]`: self-play training data
 
 mod bench;
 mod uci;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: engine [bench [depth] | perftbench]";
+const USAGE: &str =
+    "usage: kingster [bench [depth] | perftbench | datagen <file> <positions> [threads] [seed]]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,9 +49,39 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        ["datagen", path, numbers @ ..] => generate(path, numbers),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Nodes per move: enough for sensible play, cheap enough for many games.
+const DATAGEN_NODES: u64 = 5_000;
+
+fn generate(path: &str, numbers: &[&str]) -> ExitCode {
+    let numbers: Result<Vec<u64>, _> = numbers.iter().map(|n| n.parse()).collect();
+    let (positions, threads, seed) = match numbers.as_deref() {
+        Ok([positions]) => (*positions, 1, 1),
+        Ok([positions, threads]) => (*positions, *threads, 1),
+        Ok([positions, threads, seed]) => (*positions, *threads, *seed),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let config = datagen::Config {
+        positions,
+        nodes: DATAGEN_NODES,
+        threads: threads.clamp(1, 1024) as usize,
+        seed,
+    };
+    match datagen::generate(path.as_ref(), &config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            ExitCode::FAILURE
         }
     }
 }

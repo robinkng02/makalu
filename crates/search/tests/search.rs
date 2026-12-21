@@ -41,7 +41,8 @@ fn finds_mate_in_one() {
 #[test]
 fn finds_mate_in_two() {
     // Rook roller, two solutions: 1. Rb7 (or Ra7) Kg8 2. Ra8# (Rb8#).
-    let r = run_fen("7k/8/8/8/8/8/1R6/R5K1 w - - 0 1", 4);
+    // Deeper than four plies, as reductions may delay the quiet key move.
+    let r = run_fen("7k/8/8/8/8/8/1R6/R5K1 w - - 0 1", 6);
     assert!(["b2b7", "a1a7"].contains(&uci(r.best_move).as_str()));
     assert_eq!(r.score, MATE - 3);
 }

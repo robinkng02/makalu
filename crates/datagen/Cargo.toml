@@ -1,0 +1,12 @@
+[package]
+name = "datagen"
+version.workspace = true
+edition.workspace = true
+description = "Self-play training data for the evaluation network."
+
+[dependencies]
+chess-core = { path = "../chess-core" }
+search = { path = "../search" }
+
+[lints]
+workspace = true

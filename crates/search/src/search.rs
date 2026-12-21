@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use chess_core::movegen::{generate_all, generate_noisy};
 use chess_core::{Move, MoveList, PieceType, Position};
 
-use crate::eval::evaluate;
 use crate::limits::{Deadlines, SearchLimits};
+use crate::nnue::Evaluator;
 use crate::ordering::{History, Killers, MovePicker, is_quiet, push_killer, score_move};
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::tt::{Bound, TranspositionTable};
@@ -42,6 +42,40 @@ const NO_KILLERS: Killers = [Move::NULL; 2];
 
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
+
+/// Reverse futility pruning: maximum depth and margin per ply of depth.
+const RFP_MAX_DEPTH: i32 = 6;
+const RFP_MARGIN: Score = 80;
+
+/// Late move pruning: maximum depth, and quiet moves searched before giving up.
+const LMP_MAX_DEPTH: i32 = 5;
+const fn lmp_threshold(depth: i32) -> usize {
+    (3 + depth * depth) as usize
+}
+
+/// Late move reductions apply from this depth and (0-based) move index on.
+const LMR_MIN_DEPTH: i32 = 3;
+const LMR_MIN_MOVES: usize = 3;
+
+/// Late move reductions in plies, growing logarithmically with depth and
+/// move index.
+struct Reductions([[u8; 64]; 64]);
+
+impl Reductions {
+    fn new() -> Reductions {
+        let mut table = [[0; 64]; 64];
+        for (depth, row) in table.iter_mut().enumerate().skip(1) {
+            for (index, entry) in row.iter_mut().enumerate().skip(1) {
+                *entry = (0.75 + (depth as f64).ln() * (index as f64).ln() / 2.25) as u8;
+            }
+        }
+        Reductions(table)
+    }
+
+    fn get(&self, depth: i32, index: usize) -> i32 {
+        i32::from(self.0[depth.clamp(0, 63) as usize][index.min(63)])
+    }
+}
 
 /// Whether the side to move has a piece other than pawns and king.
 fn has_non_pawn_material(pos: &Position) -> bool {
@@ -81,6 +115,8 @@ pub fn search(
         killers: [[Move::NULL; 2]; MAX_PLY],
         history: History::new(),
         played: [Move::NULL; MAX_PLY],
+        reductions: Reductions::new(),
+        evaluator: Evaluator::new(),
     };
     searcher.hash_stack.extend_from_slice(history);
 
@@ -158,6 +194,8 @@ struct Searcher<'a> {
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
+    reductions: Reductions,
+    evaluator: Evaluator,
 }
 
 impl Searcher<'_> {
@@ -170,7 +208,7 @@ impl Searcher<'_> {
             let mut child = *pos;
             child.make_move(mv);
             self.played[0] = mv;
-            let score = self.search_child(&child, depth - 1, 1, alpha, beta, i == 0);
+            let score = self.search_child(&child, depth - 1, 1, alpha, beta, (i > 0).then_some(0));
             if self.aborted {
                 break;
             }
@@ -196,6 +234,10 @@ impl Searcher<'_> {
     /// Principal variation search: the first move gets the full window, the
     /// rest a null window that only proves they are no better. A move that
     /// beats alpha anyway is searched again with the full window.
+    ///
+    /// `late` is `None` for the first move, otherwise the late move
+    /// reduction. A reduced move that beats alpha is first verified at full
+    /// depth.
     /// Returns the score from the parent's point of view.
     fn search_child(
         &mut self,
@@ -204,12 +246,15 @@ impl Searcher<'_> {
         ply: usize,
         alpha: Score,
         beta: Score,
-        first: bool,
+        late: Option<i32>,
     ) -> Score {
-        if first {
+        let Some(reduction) = late else {
             return -self.negamax(child, depth, ply, -beta, -alpha);
+        };
+        let mut score = -self.negamax(child, depth - reduction, ply, -alpha - 1, -alpha);
+        if reduction > 0 && score > alpha && !self.aborted {
+            score = -self.negamax(child, depth, ply, -alpha - 1, -alpha);
         }
-        let score = -self.negamax(child, depth, ply, -alpha - 1, -alpha);
         if score > alpha && score < beta && !self.aborted {
             -self.negamax(child, depth, ply, -beta, -alpha)
         } else {
@@ -247,7 +292,7 @@ impl Searcher<'_> {
         self.nodes += 1;
 
         if ply >= MAX_PLY - 1 {
-            return evaluate(pos);
+            return self.evaluator.evaluate(pos, ply);
         }
 
         let mut tt_move = Move::NULL;
@@ -264,16 +309,34 @@ impl Searcher<'_> {
             }
         }
 
+        let pv_node = beta - alpha > 1;
+        // Only the pruning below needs it, which skips these nodes.
+        let static_eval = if pv_node || in_check {
+            -INFINITY
+        } else {
+            self.evaluator.evaluate(pos, ply)
+        };
+
+        // Reverse futility pruning: near the horizon, a position this far
+        // above beta is not going to drop below it.
+        if !pv_node
+            && !in_check
+            && depth <= RFP_MAX_DEPTH
+            && beta.abs() < MATE_BOUND
+            && static_eval - RFP_MARGIN * depth >= beta
+        {
+            return static_eval;
+        }
+
         // Null-move pruning: if the opponent cannot punish passing, a real
         // move would almost certainly fail high as well. Unsound in
         // zugzwang, which mostly arises with only pawns left.
-        let pv_node = beta - alpha > 1;
         if !pv_node
             && !in_check
             && depth >= NULL_MOVE_MIN_DEPTH
             && !self.played[ply - 1].is_null()
             && has_non_pawn_material(pos)
-            && evaluate(pos) >= beta
+            && static_eval >= beta
         {
             let reduction = 3 + depth / 4;
             let mut child = *pos;
@@ -308,10 +371,37 @@ impl Searcher<'_> {
         self.hash_stack.push(pos.hash());
         let picker = MovePicker::new(pos, moves, tt_move, &self.killers[ply], &self.history);
         for (i, mv) in picker.enumerate() {
+            // Late move pruning: near the horizon, give up once enough quiet
+            // moves have failed. A line that is being mated keeps looking
+            // for a defence.
+            if !pv_node
+                && !in_check
+                && depth <= LMP_MAX_DEPTH
+                && best > -MATE_BOUND
+                && is_quiet(mv)
+                && quiets_tried.len() >= lmp_threshold(depth)
+            {
+                continue;
+            }
             let mut child = *pos;
             child.make_move(mv);
             self.played[ply] = mv;
-            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, i == 0);
+            // Late move reduction: with good ordering, late quiet moves
+            // rarely matter. Checks and evasions are never reduced.
+            let reduction = if i >= LMR_MIN_MOVES
+                && depth >= LMR_MIN_DEPTH
+                && is_quiet(mv)
+                && !in_check
+                && !child.in_check()
+            {
+                let reduction = self.reductions.get(depth, i) - i32::from(pv_node);
+                // Leave at least one ply, so it never drops into quiescence.
+                reduction.clamp(0, depth - 2)
+            } else {
+                0
+            };
+            let late = (i > 0).then_some(reduction);
+            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late);
             if self.aborted {
                 break;
             }
@@ -360,7 +450,7 @@ impl Searcher<'_> {
         self.nodes += 1;
         self.seldepth = self.seldepth.max(ply);
         if ply >= MAX_PLY - 1 {
-            return evaluate(pos);
+            return self.evaluator.evaluate(pos, ply);
         }
 
         let in_check = pos.in_check();
@@ -374,7 +464,7 @@ impl Searcher<'_> {
             }
             best = -INFINITY;
         } else {
-            best = evaluate(pos);
+            best = self.evaluator.evaluate(pos, ply);
             if best >= beta {
                 return best;
             }
@@ -382,7 +472,9 @@ impl Searcher<'_> {
             generate_noisy(pos, &mut moves);
         }
 
-        let picker = MovePicker::new(pos, moves, Move::NULL, &NO_KILLERS, &self.history);
+        // Losing captures cannot beat standing pat; evasions are all searched.
+        let picker = MovePicker::new(pos, moves, Move::NULL, &NO_KILLERS, &self.history)
+            .skip_losing_captures(!in_check);
         for mv in picker {
             let mut child = *pos;
             child.make_move(mv);

@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 chess-core = { path = "../chess-core" }
+datagen = { path = "../datagen" }
 search = { path = "../search" }
 
 [lints]

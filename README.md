@@ -7,7 +7,8 @@ Kingster is a UCI chess engine (standard chess and Chess960), written in Rust.
 | Crate | Purpose |
 |---|---|
 | `crates/chess-core` | Rules: types, bitboards, attack tables, position, legal move generation, FEN, perft |
-| `crates/search` | Search, evaluation, time management (no I/O) |
+| `crates/search` | Search, neural network evaluation (`kingster.nnue`), time management (no I/O) |
+| `crates/datagen` | Self-play training data for the evaluation network |
 | `crates/engine` | Binary `kingster`: UCI protocol (search on its own thread), benchmark |
 
 `chess-core/build.rs` generates the magic-bitboard and square-relation tables at build time, so there is no runtime initialisation and no global mutable state.
@@ -26,10 +27,23 @@ cargo test --release -p chess-core -- --ignored    # full perft suite
 cargo build --release
 ./target/release/kingster bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
 ./target/release/kingster perftbench                 # move generation benchmark, fails on wrong counts
+./target/release/kingster datagen <file> <positions> [threads] [seed]   # self-play training data
 ./target/release/kingster                            # UCI mode
 ```
 
 UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
+
+## Training a network
+
+```sh
+python3 -m venv tools/venv && tools/venv/bin/pip install -r training/requirements.txt
+./target/release/kingster datagen data/NAME.bin 20000000 12 1    # positions, threads, seed
+tools/venv/bin/python training/train.py nets/NAME data/NAME.bin  # writes nets/NAME.nnue
+```
+
+To use a network, copy it to `crates/search/kingster.nnue` and rebuild; it is embedded in the binary.
+
+All training data comes from Kingster's own self-play.
 
 ## Testing changes (SPRT)
 

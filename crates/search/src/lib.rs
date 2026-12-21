@@ -1,11 +1,12 @@
 //! Search, evaluation and time management. Free of I/O: progress is
 //! reported through a callback, so front ends decide on the output format.
 
-pub mod eval;
 pub mod limits;
+pub mod nnue;
 mod ordering;
 pub mod score;
 mod search;
+mod see;
 pub mod tt;
 
 pub use limits::SearchLimits;

@@ -50,6 +50,10 @@ const NULL_MOVE_MIN_DEPTH: i32 = 3;
 const RFP_MAX_DEPTH: i32 = 6;
 const RFP_MARGIN: Score = 80;
 
+/// Internal iterative reduction: from this depth on, a node without a
+/// transposition-table move is searched one ply shallower.
+const IIR_MIN_DEPTH: i32 = 4;
+
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
 const fn lmp_threshold(depth: i32) -> usize {
@@ -314,6 +318,13 @@ impl Searcher<'_> {
             if cutoff {
                 return entry.score;
             }
+        }
+
+        // Internal iterative reduction: without a stored move, ordering is
+        // poor and the node probably unimportant; a shallower search is
+        // cheaper and fills the table for the next iteration.
+        if tt_move.is_null() && depth >= IIR_MIN_DEPTH {
+            depth -= 1;
         }
 
         let pv_node = beta - alpha > 1;

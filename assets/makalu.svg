@@ -19,13 +19,13 @@
     <!-- snow on both faces -->
     <path d="M252 70 L190 188 L166 236 L148 284 L180 268 L202 314 L232 276 L270 330 L264 250 Z" fill="#fffaf0"/>
     <path d="M252 70 L264 250 L270 330 L292 282 L316 312 L336 280 L364 292 L348 246 L330 196 L300 128 Z" fill="#c9d6e6"/>
-    <!-- crown, slipped over the summit and tilted -->
-    <g transform="translate(253 200) rotate(10) scale(1.08)" fill="url(#gold)" stroke-width="9.2">
-      <path d="M-62 -8 L-76 -72 L-37 -42 L0 -84 L37 -42 L76 -72 L62 -8 Q0 14 -62 -8 Z"/>
-      <path d="M-66 -28 Q0 -6 66 -28" fill="none" stroke-width="6"/>
-      <circle cx="-76" cy="-76" r="10"/>
-      <circle cx="0" cy="-88" r="11"/>
-      <circle cx="76" cy="-76" r="10"/>
+    <!-- crown around the summit; its lower corners lie on the mountain's edges -->
+    <g fill="url(#gold)">
+      <path d="M190 188 L181 104 L222 150 L262 120 L300 166 L356 129 L334 207 Q258 222 190 188 Z"/>
+      <path d="M188 165 Q258 199 340 186" fill="none" stroke-width="7"/>
+      <circle cx="180" cy="100" r="11"/>
+      <circle cx="263" cy="116" r="11"/>
+      <circle cx="358" cy="125" r="11"/>
     </g>
     <!-- base of the chess piece -->
     <rect x="104" y="372" width="304" height="30" rx="15" fill="url(#ivory)"/>

@@ -25,7 +25,7 @@ const BUCKETS: usize = 8;
 const QA: i32 = 255;
 const QB: i32 = 64;
 
-static FILE: &[u8] = include_bytes!("../kingster.nnue");
+static FILE: &[u8] = include_bytes!("../makalu.nnue");
 static NETWORK: LazyLock<Box<Network>> = LazyLock::new(|| Network::parse(FILE));
 
 struct Network {

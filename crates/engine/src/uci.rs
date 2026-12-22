@@ -16,7 +16,7 @@ use chess_core::perft::divide;
 use search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
 use search::{Memory, SearchInfo, SearchLimits, TranspositionTable, score};
 
-const NAME: &str = concat!("Kingster ", env!("CARGO_PKG_VERSION"));
+const NAME: &str = concat!("Makalu ", env!("CARGO_PKG_VERSION"));
 const AUTHOR: &str = "Robin";
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;

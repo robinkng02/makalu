@@ -143,7 +143,7 @@ const ORDER_VALUE: [i32; 6] = [1, 3, 3, 5, 9, 0];
 /// loses material is likewise only determined when its turn comes.
 pub(crate) struct MovePicker<'a> {
     pos: &'a Position,
-    moves: MoveList,
+    moves: &'a mut MoveList,
     scores: [i32; MAX_MOVES],
     next: usize,
     skip_losing: bool,
@@ -153,7 +153,7 @@ impl<'a> MovePicker<'a> {
     /// `tt_move` (or `Move::NULL`) is searched first if it is in `moves`.
     pub(crate) fn new(
         pos: &'a Position,
-        moves: MoveList,
+        moves: &'a mut MoveList,
         tt_move: Move,
         killers: &Killers,
         history: &History,
@@ -271,7 +271,7 @@ mod tests {
         let moves = legal_moves(&pos);
         let picked: Vec<Move> = MovePicker::new(
             &pos,
-            moves.clone(),
+            &mut moves.clone(),
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
@@ -295,7 +295,7 @@ mod tests {
         let winning = scores.iter().filter(|&&s| s >= 0).count();
         let kept = MovePicker::new(
             &pos,
-            moves,
+            &mut moves.clone(),
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
@@ -312,7 +312,7 @@ mod tests {
         let tt_move = pos.parse_uci_move("g2g3", false).unwrap();
         let first = MovePicker::new(
             &pos,
-            legal_moves(&pos),
+            &mut legal_moves(&pos),
             tt_move,
             &NO_KILLERS,
             &History::new(),
@@ -341,7 +341,7 @@ mod tests {
         let killers = [mv("d1h5"), mv("e1f2")];
         let picked: Vec<Move> = MovePicker::new(
             &pos,
-            legal_moves(&pos),
+            &mut legal_moves(&pos),
             Move::NULL,
             &killers,
             &history,

@@ -401,15 +401,15 @@ impl Searcher<'_> {
                 None
             },
         ];
-        let picker = MovePicker::new(
+        let mut picker = MovePicker::new(
             pos,
-            moves,
+            &mut moves,
             tt_move,
             &self.killers[ply],
             &self.history,
             &conts,
         );
-        for (i, mv) in picker.enumerate() {
+        for (i, mv) in picker.by_ref().enumerate() {
             // Late move pruning: near the horizon, give up once enough quiet
             // moves have failed. A line that is being mated keeps looking
             // for a defence.
@@ -523,16 +523,16 @@ impl Searcher<'_> {
         }
 
         // Losing captures cannot beat standing pat; evasions are all searched.
-        let picker = MovePicker::new(
+        let mut picker = MovePicker::new(
             pos,
-            moves,
+            &mut moves,
             Move::NULL,
             &NO_KILLERS,
             &self.history,
             &[None; 2],
         )
         .skip_losing_captures(!in_check);
-        for mv in picker {
+        for mv in picker.by_ref() {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);

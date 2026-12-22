@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use chess_core::Position;
 use chess_core::perft::divide;
 use search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
-use search::{SearchInfo, SearchLimits, TranspositionTable, score};
+use search::{Memory, SearchInfo, SearchLimits, TranspositionTable, score};
 
 const NAME: &str = concat!("Kingster ", env!("CARGO_PKG_VERSION"));
 const AUTHOR: &str = "Robin";
@@ -33,6 +33,8 @@ pub struct Uci<W: Write + Send + 'static> {
     chess960: bool,
     move_overhead: Duration,
     tt: Arc<TranspositionTable>,
+    /// Only ever locked by the one search running at a time.
+    memory: Arc<Mutex<Memory>>,
     out: Arc<Mutex<W>>,
     search: Option<SearchThread>,
 }
@@ -59,6 +61,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             chess960: false,
             move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS),
             tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
+            memory: Arc::default(),
             out: Arc::new(Mutex::new(out)),
             search: None,
         }
@@ -94,6 +97,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 self.stop_search();
                 self.position = Position::startpos();
                 self.tt.clear();
+                self.memory = Arc::default();
                 self.history.clear();
                 None
             }
@@ -263,14 +267,23 @@ impl<W: Write + Send + 'static> Uci<W> {
         let history = self.history.clone();
         let chess960 = self.chess960;
         let tt = Arc::clone(&self.tt);
+        let memory = Arc::clone(&self.memory);
 
         let handle = thread::Builder::new()
             .name("search".into())
             .spawn(move || {
-                let result =
-                    search::search(&position, &history, &limits, &thread_stop, &tt, |info| {
+                let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+                let result = search::search(
+                    &position,
+                    &history,
+                    &limits,
+                    &thread_stop,
+                    &tt,
+                    &mut memory,
+                    |info| {
                         let _ = send(&out, format_args!("{}", InfoLine { info, chess960 }));
-                    });
+                    },
+                );
                 // UCI: in infinite mode, `bestmove` may only be sent after `stop`.
                 while limits.infinite && !thread_stop.load(Ordering::Acquire) {
                     thread::park();

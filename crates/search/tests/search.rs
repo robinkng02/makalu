@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use chess_core::movegen::legal_moves;
 use chess_core::{Move, Position, START_FEN};
 use search::score::{DRAW, MATE, is_mate};
-use search::{SearchLimits, SearchResult, TranspositionTable, search};
+use search::{Memory, SearchLimits, SearchResult, TranspositionTable, search};
 
 fn run(pos: &Position, history: &[u64], limits: &SearchLimits) -> SearchResult {
     search(
@@ -14,6 +14,7 @@ fn run(pos: &Position, history: &[u64], limits: &SearchLimits) -> SearchResult {
         limits,
         &AtomicBool::new(false),
         &TranspositionTable::new(1),
+        &mut Memory::new(),
         |_| {},
     )
 }
@@ -120,6 +121,7 @@ fn stop_flag_aborts_and_still_returns_a_legal_move() {
         &SearchLimits::default(),
         &AtomicBool::new(true),
         &TranspositionTable::new(1),
+        &mut Memory::new(),
         |_| {},
     );
     assert!(legal_moves(&pos).contains(&r.best_move));
@@ -140,6 +142,7 @@ fn reports_each_iteration_with_a_legal_pv() {
         &limits,
         &AtomicBool::new(false),
         &TranspositionTable::new(1),
+        &mut Memory::new(),
         |info| {
             let mut pos = root;
             for &mv in info.pv {

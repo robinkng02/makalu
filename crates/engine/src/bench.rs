@@ -43,13 +43,15 @@ pub fn search(depth: u32) {
     };
     let stop = AtomicBool::new(false);
     let tt = TranspositionTable::new(search::tt::DEFAULT_HASH_MB);
+    let mut memory = search::Memory::new();
     let mut nodes = 0u64;
     let start = Instant::now();
     for fen in SEARCH_POSITIONS {
         let pos = Position::from_fen(fen).expect("bench FENs are valid");
-        // A fresh table per position keeps the node count deterministic.
+        // Fresh tables per position keep the node count deterministic.
         tt.clear();
-        nodes += search::search(&pos, &[], &limits, &stop, &tt, |_| {}).nodes;
+        memory.clear();
+        nodes += search::search(&pos, &[], &limits, &stop, &tt, &mut memory, |_| {}).nodes;
     }
     let secs = start.elapsed().as_secs_f64();
     println!(

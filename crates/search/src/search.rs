@@ -103,6 +103,33 @@ fn has_non_pawn_material(pos: &Position) -> bool {
     (pos.color(pos.side_to_move()) & !pawns_and_kings).any()
 }
 
+/// What the search learns about good moves and evaluation errors. Kept from one move of a game to
+/// the next, since most of it stays true.
+pub struct Memory {
+    history: History,
+    correction: Correction,
+}
+
+impl Memory {
+    pub fn new() -> Memory {
+        Memory {
+            history: History::new(),
+            correction: Correction::new(),
+        }
+    }
+
+    /// Forgets everything; for a new game.
+    pub fn clear(&mut self) {
+        *self = Memory::new();
+    }
+}
+
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory::new()
+    }
+}
+
 /// How often (in nodes) the clock and stop flag are polled.
 const POLL_INTERVAL: u64 = 1024;
 
@@ -110,14 +137,16 @@ const POLL_INTERVAL: u64 = 1024;
 ///
 /// `history` holds the hashes of all game positions before `pos` (oldest
 /// first) for repetition detection. Setting `stop` aborts the search; the
-/// result of the last completed iteration is returned. `tt` persists across
-/// searches; entries of earlier searches are aged, not cleared.
+/// result of the last completed iteration is returned. `tt` and `memory`
+/// persist across the searches of a game; table entries of earlier searches
+/// are aged, not cleared.
 pub fn search(
     pos: &Position,
     history: &[u64],
     limits: &SearchLimits,
     stop: &AtomicBool,
     tt: &TranspositionTable,
+    memory: &mut Memory,
     mut report: impl FnMut(&SearchInfo),
 ) -> SearchResult {
     tt.new_search();
@@ -133,8 +162,8 @@ pub fn search(
         hash_stack: Vec::with_capacity(history.len() + MAX_PLY),
         pv: PvTable::new(),
         killers: [[Move::NULL; 2]; MAX_PLY],
-        history: History::new(),
-        correction: Correction::new(),
+        history: &mut memory.history,
+        correction: &mut memory.correction,
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
         reductions: Reductions::new(),
@@ -212,8 +241,8 @@ struct Searcher<'a> {
     pv: PvTable,
     /// Per ply; fresh for every search.
     killers: [Killers; MAX_PLY],
-    history: History,
-    correction: Correction,
+    history: &'a mut History,
+    correction: &'a mut Correction,
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
@@ -416,7 +445,7 @@ impl Searcher<'_> {
             &mut moves,
             tt_move,
             &self.killers[ply],
-            &self.history,
+            self.history,
             &conts,
         );
         let mut picked = 0;
@@ -584,7 +613,7 @@ impl Searcher<'_> {
             &mut moves,
             Move::NULL,
             &NO_KILLERS,
-            &self.history,
+            self.history,
             &[None; 2],
         )
         .skip_losing_captures(!in_check);

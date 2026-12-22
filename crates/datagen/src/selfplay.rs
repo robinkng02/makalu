@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use chess_core::movegen::legal_moves;
 use chess_core::{Color, Move, Position};
 use search::score::is_mate;
-use search::{SearchLimits, TranspositionTable};
+use search::{Memory, SearchLimits, TranspositionTable};
 
 use crate::record::{Outcome, RECORD_SIZE, encode};
 use crate::rng::Rng;
@@ -26,9 +26,10 @@ const MAX_GAME_PLIES: usize = 400;
 pub fn play_game(seed: u64, nodes: u64, tt: &TranspositionTable) -> Vec<[u8; RECORD_SIZE]> {
     let mut rng = Rng::new(seed);
     tt.clear();
+    let mut memory = Memory::new();
     loop {
         if let Some((pos, history)) = random_opening(&mut rng)
-            && let Some(records) = play_from(pos, history, nodes, tt)
+            && let Some(records) = play_from(pos, history, nodes, tt, &mut memory)
         {
             return records;
         }
@@ -55,6 +56,7 @@ fn play_from(
     mut history: Vec<u64>,
     nodes: u64,
     tt: &TranspositionTable,
+    memory: &mut Memory,
 ) -> Option<Vec<[u8; RECORD_SIZE]>> {
     let limits = SearchLimits {
         nodes: Some(nodes),
@@ -70,7 +72,7 @@ fn play_from(
         if let Some(outcome) = game_over(&pos, &history) {
             break outcome;
         }
-        let result = search::search(&pos, &history, &limits, &stop, tt, |_| {});
+        let result = search::search(&pos, &history, &limits, &stop, tt, memory, |_| {});
         let (mv, score) = (result.best_move, result.score);
         if history.len() == opening_plies && score.abs() > MAX_OPENING_SCORE {
             return None;

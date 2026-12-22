@@ -202,18 +202,19 @@ pub fn search(
         }
         searcher.seldepth = 0;
         let score = searcher.root(pos, &root_moves, depth as i32);
-        if searcher.aborted {
-            // The previous best move came first, so whatever the unfinished
-            // iteration preferred is at least as good.
-            if let Some(&best) = searcher.pv.line(0).first() {
-                result.best_move = best;
-            }
+        // The previous best move came first, so whatever an unfinished
+        // iteration preferred is at least as good.
+        let best_move = match searcher.pv.line(0).first() {
+            Some(&best) => best,
+            None => break,
+        };
+        if searcher.aborted && best_move == result.best_move {
             break;
         }
         result = SearchResult {
-            best_move: searcher.pv.line(0)[0],
+            best_move,
             score,
-            depth,
+            depth: depth - u32::from(searcher.aborted),
             nodes: searcher.nodes,
         };
         report(&SearchInfo {
@@ -225,6 +226,9 @@ pub fn search(
             hashfull: tt.hashfull(),
             pv: searcher.pv.line(0),
         });
+        if searcher.aborted {
+            break;
+        }
         if searcher.soft_limit_reached() {
             break;
         }

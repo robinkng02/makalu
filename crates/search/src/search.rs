@@ -54,6 +54,11 @@ const RFP_MARGIN: Score = 80;
 /// transposition-table move is searched one ply shallower.
 const IIR_MIN_DEPTH: i32 = 4;
 
+/// Futility pruning: maximum depth, and margin = base + per ply of depth.
+const FP_MAX_DEPTH: i32 = 6;
+const FP_BASE: Score = 100;
+const FP_MARGIN: Score = 100;
+
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
 const fn lmp_threshold(depth: i32) -> usize {
@@ -414,6 +419,17 @@ impl Searcher<'_> {
                 && best > -MATE_BOUND
                 && is_quiet(mv)
                 && quiets_tried.len() >= lmp_threshold(depth)
+            {
+                continue;
+            }
+            // Futility pruning: near the horizon, a quiet move cannot lift a
+            // static evaluation this far below alpha.
+            if !pv_node
+                && !in_check
+                && depth <= FP_MAX_DEPTH
+                && best > -MATE_BOUND
+                && is_quiet(mv)
+                && static_eval + FP_BASE + FP_MARGIN * depth <= alpha
             {
                 continue;
             }

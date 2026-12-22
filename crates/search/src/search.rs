@@ -157,6 +157,7 @@ pub fn search(
         deadlines: limits.deadlines(pos.side_to_move()),
         start: Instant::now(),
         nodes: 0,
+        best_move_share: 1.0,
         seldepth: 0,
         aborted: false,
         hash_stack: Vec::with_capacity(history.len() + MAX_PLY),
@@ -202,6 +203,11 @@ pub fn search(
         searcher.seldepth = 0;
         let score = searcher.root(pos, &root_moves, depth as i32);
         if searcher.aborted {
+            // The previous best move came first, so whatever the unfinished
+            // iteration preferred is at least as good.
+            if let Some(&best) = searcher.pv.line(0).first() {
+                result.best_move = best;
+            }
             break;
         }
         result = SearchResult {
@@ -234,6 +240,8 @@ struct Searcher<'a> {
     deadlines: Deadlines,
     start: Instant,
     nodes: u64,
+    /// Share of the last iteration's nodes spent on its best move.
+    best_move_share: f64,
     seldepth: usize,
     aborted: bool,
     /// Hashes of game and search-path positions before the current node.
@@ -256,6 +264,8 @@ impl Searcher<'_> {
     fn root(&mut self, pos: &Position, moves: &[Move], depth: i32) -> Score {
         self.pv.clear(0);
         self.nodes += 1;
+        let first_node = self.nodes;
+        let mut best_move_nodes = 0;
         let (mut alpha, beta) = (-INFINITY, INFINITY);
         self.hash_stack.push(pos.hash());
         for (i, &mv) in moves.iter().enumerate() {
@@ -263,6 +273,7 @@ impl Searcher<'_> {
             let mut child = *pos;
             child.make_move(mv);
             self.played[0] = mv;
+            let nodes_before = self.nodes;
             let score = self.search_child(&child, depth - 1, 1, alpha, beta, (i > 0).then_some(0));
             if self.aborted {
                 break;
@@ -270,8 +281,11 @@ impl Searcher<'_> {
             if score > alpha {
                 alpha = score;
                 self.pv.update(0, mv);
+                best_move_nodes = self.nodes - nodes_before;
             }
         }
+        let total = (self.nodes - first_node).max(1);
+        self.best_move_share = best_move_nodes as f64 / total as f64;
         self.hash_stack.pop();
         if !self.aborted {
             self.tt.store(
@@ -666,13 +680,24 @@ impl Searcher<'_> {
         self.aborted
     }
 
+    /// Whether another iteration should not be started. A best move that took
+    /// most of the effort has no serious rival, which saves time for
+    /// positions where the choice is hard.
     fn soft_limit_reached(&self) -> bool {
+        let expired = || {
+            let soft = self.deadlines.soft?;
+            let hard = self.deadlines.hard?;
+            // Equal limits mean a fixed time per move.
+            let scaled = if soft < hard {
+                soft.mul_f64((1.5 - self.best_move_share) * 1.4).min(hard)
+            } else {
+                soft
+            };
+            Some(self.start.elapsed() >= scaled)
+        };
         self.stop.load(Ordering::Relaxed)
             || self.nodes >= self.node_limit
-            || self
-                .deadlines
-                .soft
-                .is_some_and(|t| self.start.elapsed() >= t)
+            || expired().unwrap_or(false)
     }
 }
 

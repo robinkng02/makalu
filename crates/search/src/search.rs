@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use chess_core::movegen::{generate_all, generate_noisy};
 use chess_core::{Move, MoveList, PieceType, Position};
 
+use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
@@ -126,6 +127,7 @@ pub fn search(
         pv: PvTable::new(),
         killers: [[Move::NULL; 2]; MAX_PLY],
         history: History::new(),
+        correction: Correction::new(),
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
         reductions: Reductions::new(),
@@ -204,6 +206,7 @@ struct Searcher<'a> {
     /// Per ply; fresh for every search.
     killers: [Killers; MAX_PLY],
     history: History,
+    correction: Correction,
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
@@ -337,7 +340,7 @@ impl Searcher<'_> {
         let static_eval = if pv_node || in_check {
             -INFINITY
         } else {
-            self.evaluator.evaluate(pos, ply)
+            self.static_eval(pos, ply)
         };
 
         // Reverse futility pruning: near the horizon, a position this far
@@ -491,8 +494,30 @@ impl Searcher<'_> {
             };
             self.tt
                 .store(pos.hash(), best_move, best, depth, bound, ply);
+
+            // Learn from quiet results that contradict the evaluation. A
+            // bound only does so on its own side.
+            let contradicts = match bound {
+                Bound::Exact => true,
+                Bound::Lower => best > static_eval,
+                Bound::Upper => best < static_eval,
+            };
+            if !pv_node
+                && !in_check
+                && contradicts
+                && best.abs() < MATE_BOUND
+                && (best_move.is_null() || is_quiet(best_move))
+            {
+                self.correction.update(pos, best - static_eval, depth);
+            }
         }
         best
+    }
+
+    /// Network evaluation, corrected by what the search has learned.
+    fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
+        let eval = self.evaluator.evaluate(pos, ply);
+        self.correction.apply(pos, eval)
     }
 
     /// Resolves captures until the position is quiet, so the static
@@ -519,7 +544,7 @@ impl Searcher<'_> {
             }
             best = -INFINITY;
         } else {
-            best = self.evaluator.evaluate(pos, ply);
+            best = self.static_eval(pos, ply);
             if best >= beta {
                 return best;
             }

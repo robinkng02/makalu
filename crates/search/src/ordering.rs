@@ -195,12 +195,7 @@ impl Iterator for MovePicker<'_> {
     fn next(&mut self) -> Option<Move> {
         let len = self.moves.len();
         while self.next < len {
-            let mut best = self.next;
-            for i in self.next + 1..len {
-                if self.scores[i] > self.scores[best] {
-                    best = i;
-                }
-            }
+            let best = self.next + first_max(&self.scores[self.next..len]);
             let (mv, score) = (self.moves[best], self.scores[best]);
             let losing = (NOISY_BASE..TT_MOVE).contains(&score) && !see_ge(self.pos, mv, 0);
             if losing && !self.skip_losing {
@@ -216,6 +211,18 @@ impl Iterator for MovePicker<'_> {
         }
         None
     }
+}
+
+/// Index of the first maximum of `scores`, which must not be empty.
+///
+/// Finding the value first and its position second takes two passes, but
+/// both are free of unpredictable branches and the first one vectorises.
+fn first_max(scores: &[i32]) -> usize {
+    let max = scores.iter().fold(i32::MIN, |max, &score| max.max(score));
+    scores
+        .iter()
+        .position(|&score| score == max)
+        .expect("scores is not empty")
 }
 
 pub(crate) fn score_move(pos: &Position, mv: Move) -> i32 {

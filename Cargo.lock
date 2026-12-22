@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "chess-core"
-version = "0.4.0"
+version = "0.5.0-dev"
 
 [[package]]
 name = "datagen"
-version = "0.4.0"
+version = "0.5.0-dev"
 dependencies = [
  "chess-core",
  "search",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.4.0"
+version = "0.5.0-dev"
 dependencies = [
  "chess-core",
  "datagen",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "search"
-version = "0.4.0"
+version = "0.5.0-dev"
 dependencies = [
  "chess-core",
 ]

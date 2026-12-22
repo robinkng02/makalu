@@ -20,7 +20,7 @@
     <path d="M252 70 L190 188 L166 236 L148 284 L180 268 L202 314 L232 276 L270 330 L264 250 Z" fill="#fffaf0"/>
     <path d="M252 70 L264 250 L270 330 L292 282 L316 312 L336 280 L364 292 L348 246 L330 196 L300 128 Z" fill="#c9d6e6"/>
     <!-- crown, slipped over the summit and tilted -->
-    <g transform="translate(252 238) rotate(9) scale(1.2)" fill="url(#gold)" stroke-width="8.4">
+    <g transform="translate(253 200) rotate(10) scale(1.08)" fill="url(#gold)" stroke-width="9.2">
       <path d="M-62 -8 L-76 -72 L-37 -42 L0 -84 L37 -42 L76 -72 L62 -8 Q0 14 -62 -8 Z"/>
       <path d="M-66 -28 Q0 -6 66 -28" fill="none" stroke-width="6"/>
       <circle cx="-76" cy="-76" r="10"/>

@@ -146,6 +146,8 @@ pub(crate) struct MovePicker<'a> {
     moves: &'a mut MoveList,
     scores: [i32; MAX_MOVES],
     next: usize,
+    /// End of the moves still to be handed out.
+    end: usize,
     skip_losing: bool,
 }
 
@@ -173,11 +175,13 @@ impl<'a> MovePicker<'a> {
                 history.get(pos, mv, conts)
             };
         }
+        let end = moves.len();
         MovePicker {
             pos,
             moves,
             scores,
             next: 0,
+            end,
             skip_losing: false,
         }
     }
@@ -187,15 +191,28 @@ impl<'a> MovePicker<'a> {
         self.skip_losing = skip;
         self
     }
+
+    /// Drops all remaining quiet moves at once, which is much cheaper than
+    /// picking them one by one to ignore them.
+    pub(crate) fn skip_quiets(&mut self) {
+        let mut end = self.next;
+        for i in self.next..self.end {
+            if !is_quiet(self.moves[i]) {
+                self.moves.swap(end, i);
+                self.scores.swap(end, i);
+                end += 1;
+            }
+        }
+        self.end = end;
+    }
 }
 
 impl Iterator for MovePicker<'_> {
     type Item = Move;
 
     fn next(&mut self) -> Option<Move> {
-        let len = self.moves.len();
-        while self.next < len {
-            let best = self.next + first_max(&self.scores[self.next..len]);
+        while self.next < self.end {
+            let best = self.next + first_max(&self.scores[self.next..self.end]);
             let (mv, score) = (self.moves[best], self.scores[best]);
             let losing = (NOISY_BASE..TT_MOVE).contains(&score) && !see_ge(self.pos, mv, 0);
             if losing && !self.skip_losing {
@@ -304,6 +321,39 @@ mod tests {
         .skip_losing_captures(true)
         .count();
         assert_eq!(kept, winning);
+    }
+
+    #[test]
+    fn skipping_quiets_keeps_every_other_move() {
+        let pos = Position::from_fen(
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        )
+        .unwrap();
+        let moves = legal_moves(&pos);
+        let pick = |skip: bool| -> Vec<Move> {
+            let mut list = moves.clone();
+            let mut picker = MovePicker::new(
+                &pos,
+                &mut list,
+                Move::NULL,
+                &NO_KILLERS,
+                &History::new(),
+                &NO_CONTS,
+            );
+            let first = picker.next();
+            if skip {
+                picker.skip_quiets();
+            }
+            first.into_iter().chain(picker).collect()
+        };
+        let mut noisy = pick(false);
+        noisy.retain(|&mv| !is_quiet(mv));
+        let mut kept = pick(true);
+        assert!(noisy.len() > 3 && noisy.len() < moves.len());
+        // Equal scores may come in a different order.
+        noisy.sort_by_key(|mv| mv.raw());
+        kept.sort_by_key(|mv| mv.raw());
+        assert_eq!(kept, noisy);
     }
 
     #[test]

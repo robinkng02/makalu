@@ -128,6 +128,10 @@ fn difference(a: &Pieces, b: &Pieces) -> u32 {
         .sum()
 }
 
+/// Largest difference a single move makes, except for castling: a capture
+/// removes two pieces and adds one.
+const ONE_MOVE: u32 = 3;
+
 /// Changed pieces between two positions: (colour, type, square).
 type Change = (Color, PieceType, u8);
 
@@ -235,11 +239,16 @@ impl Evaluator {
             return DRAW;
         }
         let pieces = pieces_of(pos);
-        // The parent is usually closest, but it may not have been evaluated
-        // on this path; then a sibling or grandparent can be closer.
-        let base = (ply.saturating_sub(2)..=ply)
-            .min_by_key(|&p| difference(&self.stack[p].pieces, &pieces))
-            .expect("range is not empty");
+        // The parent is usually one move away. If it was not evaluated on
+        // this path, a sibling or grandparent can be closer.
+        let parent = ply.saturating_sub(1);
+        let base = if difference(&self.stack[parent].pieces, &pieces) <= ONE_MOVE {
+            parent
+        } else {
+            (ply.saturating_sub(2)..=ply)
+                .min_by_key(|&p| difference(&self.stack[p].pieces, &pieces))
+                .expect("range is not empty")
+        };
         let changes = Changes::between(&self.stack[base].pieces, &pieces);
         if base == ply {
             // Rare enough (siblings) that a copy of the old values is fine.

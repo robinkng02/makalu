@@ -1,9 +1,12 @@
-//! Neural network evaluation: (768 -> 256) x 2 -> 1 with SCReLU activation.
+//! Neural network evaluation: (768 -> 256) x 2 -> 8 with SCReLU activation.
 //!
 //! The 768 inputs are piece type x own/opponent x square. The first layer
 //! ("accumulator") sees the board once from each colour's side. Since a move
 //! only changes a few inputs, accumulators are updated from a similar
-//! position instead of being computed from scratch.
+//! position instead of being computed from scratch. A side whose king is on
+//! files e-h sees the board mirrored, so only a king crossing the middle
+//! needs a fresh start for its half. The number of pieces on
+//! the board selects one of the 8 outputs.
 //!
 //! The network is trained by `training/train.py`, which also defines the
 //! file format and contains an integer reference of the inference.
@@ -16,6 +19,7 @@ use crate::score::{DRAW, MATE_BOUND, MAX_PLY, Score};
 
 const INPUTS: usize = 768;
 const HIDDEN: usize = 256;
+const BUCKETS: usize = 8;
 
 /// Quantisation factors of the first layer and of the output weights.
 const QA: i32 = 255;
@@ -27,9 +31,9 @@ static NETWORK: LazyLock<Box<Network>> = LazyLock::new(|| Network::parse(FILE));
 struct Network {
     feature_weights: [[i16; HIDDEN]; INPUTS],
     feature_biases: [i16; HIDDEN],
-    /// First the side to move's half, then the opponent's.
-    output_weights: [[i16; HIDDEN]; 2],
-    output_bias: i32,
+    /// Per bucket, first the side to move's half, then the opponent's.
+    output_weights: [[[i16; HIDDEN]; 2]; BUCKETS],
+    output_biases: [i32; BUCKETS],
     scale: i32,
 }
 
@@ -38,13 +42,17 @@ impl Network {
     /// in spirit; tests catch it.
     fn parse(file: &[u8]) -> Box<Network> {
         let (header, body) = file.split_at(16);
-        assert_eq!(&header[..8], b"KNNUE001", "unknown network format");
+        assert_eq!(&header[..8], b"KNNUE003", "unknown network format");
         let u32_at = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
         assert_eq!(u32_at(8) as usize, HIDDEN, "unexpected layer size");
 
-        let shorts = INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN;
-        assert_eq!(body.len(), 2 * shorts + 4, "unexpected network size");
-        let (weights, bias) = body.split_at(2 * shorts);
+        let shorts = INPUTS * HIDDEN + HIDDEN + BUCKETS * 2 * HIDDEN;
+        assert_eq!(
+            body.len(),
+            2 * shorts + 4 * BUCKETS,
+            "unexpected network size"
+        );
+        let (weights, biases) = body.split_at(2 * shorts);
         let mut weights = weights
             .as_chunks()
             .0
@@ -54,31 +62,37 @@ impl Network {
         let mut net = Box::new(Network {
             feature_weights: [[0; HIDDEN]; INPUTS],
             feature_biases: [0; HIDDEN],
-            output_weights: [[0; HIDDEN]; 2],
-            output_bias: i32::from_le_bytes(bias.try_into().unwrap()),
+            output_weights: [[[0; HIDDEN]; 2]; BUCKETS],
+            output_biases: [0; BUCKETS],
             scale: u32_at(12) as i32,
         });
         let Network {
             feature_weights,
             feature_biases,
             output_weights,
+            output_biases,
             ..
         } = &mut *net;
         let targets = feature_weights
             .as_flattened_mut()
             .iter_mut()
             .chain(feature_biases)
-            .chain(output_weights.as_flattened_mut());
+            .chain(output_weights.as_flattened_mut().as_flattened_mut());
         for (target, weight) in targets.zip(&mut weights) {
             *target = weight;
+        }
+        for (target, &bytes) in output_biases.iter_mut().zip(biases.as_chunks().0) {
+            *target = i32::from_le_bytes(bytes);
         }
         net
     }
 
-    fn output(&self, own: &Half, other: &Half) -> Score {
-        let sum = screlu_dot(own, &self.output_weights[0])
-            .wrapping_add(screlu_dot(other, &self.output_weights[1]));
-        let logit = i64::from(sum / QA + self.output_bias);
+    /// Evaluation of a position with `count` pieces.
+    fn output(&self, own: &Half, other: &Half, count: u32) -> Score {
+        let bucket = (count as usize - 1) / 4;
+        let weights = &self.output_weights[bucket];
+        let sum = screlu_dot(own, &weights[0]).wrapping_add(screlu_dot(other, &weights[1]));
+        let logit = i64::from(sum / QA + self.output_biases[bucket]);
         (logit * i64::from(self.scale) / i64::from(QA * QB)) as Score
     }
 }
@@ -96,25 +110,44 @@ fn screlu_dot(values: &Half, weights: &Half) -> i32 {
     })
 }
 
-/// Input index of a piece as seen from `view`'s side of the board.
-fn feature(view: Color, color: Color, piece: PieceType, square: usize) -> usize {
-    let plane = piece.index() + if color == view { 0 } else { 6 };
-    let square = if view == Color::White {
-        square
-    } else {
-        square ^ 56
-    };
-    64 * plane + square
+/// How a side sees the board: from its own first rank, and mirrored if its
+/// king is on files e-h.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View {
+    color: Color,
+    /// Applied to square numbers.
+    flip: u8,
+}
+
+impl View {
+    fn of(color: Color, pieces: &Pieces) -> View {
+        let king = pieces[color.index()][PieceType::King.index()].lsb();
+        let ranks = if color == Color::White { 0 } else { 56 };
+        let files = if king.file() >= 4 { 7 } else { 0 };
+        View {
+            color,
+            flip: ranks ^ files,
+        }
+    }
+
+    /// Input index of a piece.
+    fn feature(self, (color, piece, square): Change) -> usize {
+        let plane = piece.index() + if color == self.color { 0 } else { 6 };
+        64 * plane + usize::from(square ^ self.flip)
+    }
 }
 
 /// First-layer output for both colours, with the pieces it was built from.
 #[derive(Clone)]
 struct Accumulator {
     halves: [Half; 2],
+    views: [View; 2],
     pieces: Pieces,
 }
 
 type Pieces = [[Bitboard; 6]; 2];
+
+const NO_PIECES: Pieces = [[Bitboard::EMPTY; 6]; 2];
 
 fn pieces_of(pos: &Position) -> Pieces {
     Color::ALL.map(|color| PieceType::ALL.map(|piece| pos.pieces_of(color, piece)))
@@ -174,10 +207,8 @@ impl Changes {
 
 /// Writes `base` with the given changes applied to `target`. The two usual
 /// cases, a plain move and a capture, take a single pass over the layer.
-fn apply(net: &Network, view: Color, base: &Half, changes: &Changes, target: &mut Half) {
-    let weights = |&(color, piece, square): &Change| {
-        &net.feature_weights[feature(view, color, piece, usize::from(square))]
-    };
+fn apply(net: &Network, view: View, base: &Half, changes: &Changes, target: &mut Half) {
+    let weights = |&change: &Change| &net.feature_weights[view.feature(change)];
     match (changes.removed(), changes.added()) {
         ([from], [to]) => {
             let (from, to) = (weights(from), weights(to));
@@ -225,7 +256,8 @@ impl Evaluator {
         let net: &Network = &NETWORK;
         let empty = Accumulator {
             halves: [net.feature_biases; 2],
-            pieces: [[Bitboard::EMPTY; 6]; 2],
+            views: Color::ALL.map(|color| View { color, flip: 0 }),
+            pieces: NO_PIECES,
         };
         Evaluator {
             net,
@@ -250,20 +282,29 @@ impl Evaluator {
                 .expect("range is not empty")
         };
         let changes = Changes::between(&self.stack[base].pieces, &pieces);
-        if base == ply {
-            // Rare enough (siblings) that a copy of the old values is fine.
-            let old = self.stack[ply].halves;
-            for view in Color::ALL {
-                let target = &mut self.stack[ply].halves[view.index()];
-                apply(self.net, view, &old[view.index()], &changes, target);
-            }
-        } else {
-            let (before, rest) = self.stack.split_at_mut(ply);
-            for view in Color::ALL {
-                let i = view.index();
+        for color in Color::ALL {
+            let i = color.index();
+            let view = View::of(color, &pieces);
+            if view != self.stack[base].views[i] {
+                let all = Changes::between(&NO_PIECES, &pieces);
+                let target = &mut self.stack[ply].halves[i];
+                apply(self.net, view, &self.net.feature_biases, &all, target);
+            } else if base == ply {
+                // Rare enough (siblings) that a copy of the old values is fine.
+                let old = self.stack[ply].halves[i];
+                apply(
+                    self.net,
+                    view,
+                    &old,
+                    &changes,
+                    &mut self.stack[ply].halves[i],
+                );
+            } else {
+                let (before, rest) = self.stack.split_at_mut(ply);
                 let target = &mut rest[0].halves[i];
                 apply(self.net, view, &before[base].halves[i], &changes, target);
             }
+            self.stack[ply].views[i] = view;
         }
         let accumulator = &mut self.stack[ply];
         accumulator.pieces = pieces;
@@ -272,6 +313,7 @@ impl Evaluator {
         let score = self.net.output(
             &accumulator.halves[us.index()],
             &accumulator.halves[(!us).index()],
+            pos.occupied().count(),
         );
         score.clamp(1 - MATE_BOUND, MATE_BOUND - 1)
     }

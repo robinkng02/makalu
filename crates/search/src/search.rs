@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use chess_core::movegen::{generate_all, generate_noisy};
 use chess_core::{Move, MoveList, PieceType, Position};
 
+use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
@@ -16,6 +17,7 @@ use crate::ordering::{
     push_killer, score_move,
 };
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
+use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
 
 /// Progress report after each completed iteration.
@@ -59,6 +61,12 @@ const FP_MAX_DEPTH: i32 = 6;
 const FP_BASE: Score = 100;
 const FP_MARGIN: Score = 100;
 
+/// Pruning of moves that lose material: maximum depth, and tolerated loss
+/// per ply of depth for quiet and for noisy moves.
+const SEE_MAX_DEPTH: i32 = 6;
+const SEE_QUIET_MARGIN: i32 = 50;
+const SEE_NOISY_MARGIN: i32 = 90;
+
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
 const fn lmp_threshold(depth: i32) -> usize {
@@ -95,6 +103,33 @@ fn has_non_pawn_material(pos: &Position) -> bool {
     (pos.color(pos.side_to_move()) & !pawns_and_kings).any()
 }
 
+/// What the search learns about good moves and evaluation errors. Kept from one move of a game to
+/// the next, since most of it stays true.
+pub struct Memory {
+    history: History,
+    correction: Correction,
+}
+
+impl Memory {
+    pub fn new() -> Memory {
+        Memory {
+            history: History::new(),
+            correction: Correction::new(),
+        }
+    }
+
+    /// Forgets everything; for a new game.
+    pub fn clear(&mut self) {
+        *self = Memory::new();
+    }
+}
+
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory::new()
+    }
+}
+
 /// How often (in nodes) the clock and stop flag are polled.
 const POLL_INTERVAL: u64 = 1024;
 
@@ -102,14 +137,16 @@ const POLL_INTERVAL: u64 = 1024;
 ///
 /// `history` holds the hashes of all game positions before `pos` (oldest
 /// first) for repetition detection. Setting `stop` aborts the search; the
-/// result of the last completed iteration is returned. `tt` persists across
-/// searches; entries of earlier searches are aged, not cleared.
+/// result of the last completed iteration is returned. `tt` and `memory`
+/// persist across the searches of a game; table entries of earlier searches
+/// are aged, not cleared.
 pub fn search(
     pos: &Position,
     history: &[u64],
     limits: &SearchLimits,
     stop: &AtomicBool,
     tt: &TranspositionTable,
+    memory: &mut Memory,
     mut report: impl FnMut(&SearchInfo),
 ) -> SearchResult {
     tt.new_search();
@@ -120,12 +157,14 @@ pub fn search(
         deadlines: limits.deadlines(pos.side_to_move()),
         start: Instant::now(),
         nodes: 0,
+        best_move_share: 1.0,
         seldepth: 0,
         aborted: false,
         hash_stack: Vec::with_capacity(history.len() + MAX_PLY),
         pv: PvTable::new(),
         killers: [[Move::NULL; 2]; MAX_PLY],
-        history: History::new(),
+        history: &mut memory.history,
+        correction: &mut memory.correction,
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
         reductions: Reductions::new(),
@@ -164,6 +203,11 @@ pub fn search(
         searcher.seldepth = 0;
         let score = searcher.root(pos, &root_moves, depth as i32);
         if searcher.aborted {
+            // The previous best move came first, so whatever the unfinished
+            // iteration preferred is at least as good.
+            if let Some(&best) = searcher.pv.line(0).first() {
+                result.best_move = best;
+            }
             break;
         }
         result = SearchResult {
@@ -196,6 +240,8 @@ struct Searcher<'a> {
     deadlines: Deadlines,
     start: Instant,
     nodes: u64,
+    /// Share of the last iteration's nodes spent on its best move.
+    best_move_share: f64,
     seldepth: usize,
     aborted: bool,
     /// Hashes of game and search-path positions before the current node.
@@ -203,7 +249,8 @@ struct Searcher<'a> {
     pv: PvTable,
     /// Per ply; fresh for every search.
     killers: [Killers; MAX_PLY],
-    history: History,
+    history: &'a mut History,
+    correction: &'a mut Correction,
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
@@ -217,6 +264,8 @@ impl Searcher<'_> {
     fn root(&mut self, pos: &Position, moves: &[Move], depth: i32) -> Score {
         self.pv.clear(0);
         self.nodes += 1;
+        let first_node = self.nodes;
+        let mut best_move_nodes = 0;
         let (mut alpha, beta) = (-INFINITY, INFINITY);
         self.hash_stack.push(pos.hash());
         for (i, &mv) in moves.iter().enumerate() {
@@ -224,6 +273,7 @@ impl Searcher<'_> {
             let mut child = *pos;
             child.make_move(mv);
             self.played[0] = mv;
+            let nodes_before = self.nodes;
             let score = self.search_child(&child, depth - 1, 1, alpha, beta, (i > 0).then_some(0));
             if self.aborted {
                 break;
@@ -231,8 +281,11 @@ impl Searcher<'_> {
             if score > alpha {
                 alpha = score;
                 self.pv.update(0, mv);
+                best_move_nodes = self.nodes - nodes_before;
             }
         }
+        let total = (self.nodes - first_node).max(1);
+        self.best_move_share = best_move_nodes as f64 / total as f64;
         self.hash_stack.pop();
         if !self.aborted {
             self.tt.store(
@@ -337,7 +390,7 @@ impl Searcher<'_> {
         let static_eval = if pv_node || in_check {
             -INFINITY
         } else {
-            self.evaluator.evaluate(pos, ply)
+            self.static_eval(pos, ply)
         };
 
         // Reverse futility pruning: near the horizon, a position this far
@@ -401,15 +454,18 @@ impl Searcher<'_> {
                 None
             },
         ];
-        let picker = MovePicker::new(
+        let mut picker = MovePicker::new(
             pos,
-            moves,
+            &mut moves,
             tt_move,
             &self.killers[ply],
-            &self.history,
+            self.history,
             &conts,
         );
-        for (i, mv) in picker.enumerate() {
+        let mut picked = 0;
+        while let Some(mv) = picker.next() {
+            let i = picked;
+            picked += 1;
             // Late move pruning: near the horizon, give up once enough quiet
             // moves have failed. A line that is being mated keeps looking
             // for a defence.
@@ -420,6 +476,7 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && quiets_tried.len() >= lmp_threshold(depth)
             {
+                picker.skip_quiets();
                 continue;
             }
             // Futility pruning: near the horizon, a quiet move cannot lift a
@@ -430,6 +487,26 @@ impl Searcher<'_> {
                 && best > -MATE_BOUND
                 && is_quiet(mv)
                 && static_eval + FP_BASE + FP_MARGIN * depth <= alpha
+            {
+                picker.skip_quiets();
+                continue;
+            }
+            // Near the horizon, moves that lose too much material in the
+            // exchange on their target square are not worth a search.
+            if !pv_node
+                && !in_check
+                && depth <= SEE_MAX_DEPTH
+                && best > -MATE_BOUND
+                && !see_ge(
+                    pos,
+                    mv,
+                    -depth
+                        * if is_quiet(mv) {
+                            SEE_QUIET_MARGIN
+                        } else {
+                            SEE_NOISY_MARGIN
+                        },
+                )
             {
                 continue;
             }
@@ -486,8 +563,30 @@ impl Searcher<'_> {
             };
             self.tt
                 .store(pos.hash(), best_move, best, depth, bound, ply);
+
+            // Learn from quiet results that contradict the evaluation. A
+            // bound only does so on its own side.
+            let contradicts = match bound {
+                Bound::Exact => true,
+                Bound::Lower => best > static_eval,
+                Bound::Upper => best < static_eval,
+            };
+            if !pv_node
+                && !in_check
+                && contradicts
+                && best.abs() < MATE_BOUND
+                && (best_move.is_null() || is_quiet(best_move))
+            {
+                self.correction.update(pos, best - static_eval, depth);
+            }
         }
         best
+    }
+
+    /// Network evaluation, corrected by what the search has learned.
+    fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
+        let eval = self.evaluator.evaluate(pos, ply);
+        self.correction.apply(pos, eval)
     }
 
     /// Resolves captures until the position is quiet, so the static
@@ -514,7 +613,7 @@ impl Searcher<'_> {
             }
             best = -INFINITY;
         } else {
-            best = self.evaluator.evaluate(pos, ply);
+            best = self.static_eval(pos, ply);
             if best >= beta {
                 return best;
             }
@@ -523,16 +622,16 @@ impl Searcher<'_> {
         }
 
         // Losing captures cannot beat standing pat; evasions are all searched.
-        let picker = MovePicker::new(
+        let mut picker = MovePicker::new(
             pos,
-            moves,
+            &mut moves,
             Move::NULL,
             &NO_KILLERS,
-            &self.history,
+            self.history,
             &[None; 2],
         )
         .skip_losing_captures(!in_check);
-        for mv in picker {
+        for mv in picker.by_ref() {
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
@@ -581,13 +680,24 @@ impl Searcher<'_> {
         self.aborted
     }
 
+    /// Whether another iteration should not be started. A best move that took
+    /// most of the effort has no serious rival, which saves time for
+    /// positions where the choice is hard.
     fn soft_limit_reached(&self) -> bool {
+        let expired = || {
+            let soft = self.deadlines.soft?;
+            let hard = self.deadlines.hard?;
+            // Equal limits mean a fixed time per move.
+            let scaled = if soft < hard {
+                soft.mul_f64((1.5 - self.best_move_share) * 1.4).min(hard)
+            } else {
+                soft
+            };
+            Some(self.start.elapsed() >= scaled)
+        };
         self.stop.load(Ordering::Relaxed)
             || self.nodes >= self.node_limit
-            || self
-                .deadlines
-                .soft
-                .is_some_and(|t| self.start.elapsed() >= t)
+            || expired().unwrap_or(false)
     }
 }
 

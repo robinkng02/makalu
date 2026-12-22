@@ -1,6 +1,7 @@
 //! Search, evaluation and time management. Free of I/O: progress is
 //! reported through a callback, so front ends decide on the output format.
 
+mod correction;
 pub mod limits;
 pub mod nnue;
 mod ordering;
@@ -10,5 +11,5 @@ mod see;
 pub mod tt;
 
 pub use limits::SearchLimits;
-pub use search::{SearchInfo, SearchResult, search};
+pub use search::{Memory, SearchInfo, SearchResult, search};
 pub use tt::TranspositionTable;

@@ -6,9 +6,13 @@ Usage:
 
 Writes NAME.nnue (quantised, for the engine) and NAME.pt (float weights).
 
-Architecture: (768 -> HIDDEN) x 2 -> 1 with SCReLU activation. The 768 inputs
+Architecture: (768 -> HIDDEN) x 2 -> 8 with SCReLU activation. The 768 inputs
 are piece type x own/opponent x square. The same first layer sees the board
-once from each side; the side to move's half always comes first.
+once from each side; the side to move's half always comes first. A side
+whose king is on files e-h sees the board mirrored, so its king is always on
+files a-d and every pattern is learned only once. The number
+of pieces on the board selects one of the 8 outputs, so each phase of the
+game has its own.
 
 The input format is documented in crates/datagen/src/record.rs.
 """
@@ -27,7 +31,9 @@ from torch import Tensor, nn
 
 RECORD_SIZE = 32
 INPUTS = 768
-MAGIC = b"KNNUE001"
+MAGIC = b"KNNUE003"
+# Output b evaluates positions with 4b+1 to 4b+4 pieces.
+BUCKETS = 8
 
 # Centipawns per logit: sigmoid(score / SCALE) is the expected game result.
 # Fits the self-play data (+100 cp scores 62 %, +300 cp scores 81 %).
@@ -39,23 +45,35 @@ QB = 64
 MAX_WEIGHT = 1.98
 
 
+def bucket_of(own: Tensor) -> Tensor:
+    """Output bucket of each position, from either side's inputs."""
+    return (own.sum(1).long() - 1) // 4
+
+
 class Network(nn.Module):
     def __init__(self, hidden: int) -> None:
         super().__init__()
         self.features = nn.Linear(INPUTS, hidden)
-        self.output = nn.Linear(2 * hidden, 1)
+        self.output = nn.Linear(2 * hidden, BUCKETS)
         # Only ~2-32 of the 768 inputs are active at a time.
         nn.init.uniform_(self.features.weight, -0.1, 0.1)
 
     def forward(self, own: Tensor, other: Tensor) -> Tensor:
         """Expected result as a logit, from the side to move's view."""
         both = torch.cat([self.features(own), self.features(other)], dim=1)
-        return self.output(both.clamp(0, 1).square()).squeeze(1)
+        outputs = self.output(both.clamp(0, 1).square())
+        return outputs.gather(1, bucket_of(own)[:, None]).squeeze(1)
 
     @torch.no_grad()
     def clip(self) -> None:
         for p in (self.features.weight, self.output.weight):
             p.clamp_(-MAX_WEIGHT, MAX_WEIGHT)
+
+
+def mirror(view: Tensor) -> Tensor:
+    """Flips the files of (n, 2, 6, 8, 8) boards whose own king is on e-h."""
+    flip = view[:, 0, 5, :, 4:].sum((1, 2)) > 0
+    return torch.where(flip[:, None, None, None, None], view.flip(4), view)
 
 
 def decode(records: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -79,6 +97,7 @@ def decode(records: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
 
     score = r[:, 24] | (r[:, 25] << 8)
     score = torch.where(score >= 1 << 15, score - (1 << 16), score)
+    own, other = mirror(own), mirror(other)
     return own.reshape(n, INPUTS), other.reshape(n, INPUTS), score.float(), r[:, 26].float() / 2
 
 
@@ -107,7 +126,7 @@ def quantise(net: Network) -> dict[str, np.ndarray]:
     return {
         "feature_weights": q(net.features.weight.T, QA, np.int16),  # [768][hidden]
         "feature_biases": q(net.features.bias, QA, np.int16),
-        "output_weights": q(net.output.weight[0], QB, np.int16),  # own half, other half
+        "output_weights": q(net.output.weight, QB, np.int16),  # [bucket][own half, other half]
         "output_bias": q(net.output.bias, QA * QB, np.int32),
     }
 
@@ -120,9 +139,11 @@ def quantised_eval(weights: dict[str, np.ndarray], own: np.ndarray, other: np.nd
     ]
     assert max(np.abs(h).max() for h in halves) < 1 << 15, "accumulator overflow"
     active = np.clip(np.concatenate(halves, axis=1), 0, QA).astype(np.int64)
-    total = (active * active) @ weights["output_weights"].astype(np.int64)
+    bucket = (own.sum(axis=1).astype(np.int64) - 1) // 4
+    total = np.einsum("ij,ij->i", active * active, weights["output_weights"].astype(np.int64)[bucket])
+    assert np.abs(total).max() < 1 << 31, "output overflow"
     # Division truncates towards zero, as in Rust.
-    total = np.trunc(total / QA).astype(np.int64) + weights["output_bias"]
+    total = np.trunc(total / QA).astype(np.int64) + weights["output_bias"][bucket]
     return np.trunc(total * SCALE / (QA * QB)).astype(np.int64)
 
 
@@ -150,7 +171,7 @@ def material_report(net: Network, device: torch.device) -> str:
         boards.append(x)
     x = torch.stack(boards).reshape(-1, 2, 6, 8, 8).to(device)
     with torch.no_grad():
-        cp = net(x.flatten(1), x.flip(1, 3).flatten(1)) * SCALE
+        cp = net(mirror(x).flatten(1), mirror(x.flip(1, 3)).flatten(1)) * SCALE
     names = ("start", "+pawn", "+knight", "+bishop", "+rook", "+queen")
     return "  ".join(f"{name} {value:+.0f}" for name, value in zip(names, cp.tolist()))
 

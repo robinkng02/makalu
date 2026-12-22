@@ -11,7 +11,10 @@ use chess_core::{Move, MoveList, PieceType, Position};
 
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
-use crate::ordering::{History, Killers, MovePicker, is_quiet, push_killer, score_move};
+use crate::ordering::{
+    Continuation, Continuations, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
+    push_killer, score_move,
+};
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::tt::{Bound, TranspositionTable};
 
@@ -46,6 +49,15 @@ const NULL_MOVE_MIN_DEPTH: i32 = 3;
 /// Reverse futility pruning: maximum depth and margin per ply of depth.
 const RFP_MAX_DEPTH: i32 = 6;
 const RFP_MARGIN: Score = 80;
+
+/// Internal iterative reduction: from this depth on, a node without a
+/// transposition-table move is searched one ply shallower.
+const IIR_MIN_DEPTH: i32 = 4;
+
+/// Futility pruning: maximum depth, and margin = base + per ply of depth.
+const FP_MAX_DEPTH: i32 = 6;
+const FP_BASE: Score = 100;
+const FP_MARGIN: Score = 100;
 
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
@@ -115,6 +127,7 @@ pub fn search(
         killers: [[Move::NULL; 2]; MAX_PLY],
         history: History::new(),
         played: [Move::NULL; MAX_PLY],
+        played_conts: [None; MAX_PLY],
         reductions: Reductions::new(),
         evaluator: Evaluator::new(),
     };
@@ -194,6 +207,8 @@ struct Searcher<'a> {
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
+    /// Continuation context of the move at each ply; `None` for a null move.
+    played_conts: [Continuation; MAX_PLY],
     reductions: Reductions,
     evaluator: Evaluator,
 }
@@ -205,6 +220,7 @@ impl Searcher<'_> {
         let (mut alpha, beta) = (-INFINITY, INFINITY);
         self.hash_stack.push(pos.hash());
         for (i, &mv) in moves.iter().enumerate() {
+            self.played_conts[0] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
             self.played[0] = mv;
@@ -309,6 +325,13 @@ impl Searcher<'_> {
             }
         }
 
+        // Internal iterative reduction: without a stored move, ordering is
+        // poor and the node probably unimportant; a shallower search is
+        // cheaper and fills the table for the next iteration.
+        if tt_move.is_null() && depth >= IIR_MIN_DEPTH {
+            depth -= 1;
+        }
+
         let pv_node = beta - alpha > 1;
         // Only the pruning below needs it, which skips these nodes.
         let static_eval = if pv_node || in_check {
@@ -342,6 +365,7 @@ impl Searcher<'_> {
             let mut child = *pos;
             child.make_null_move();
             self.played[ply] = Move::NULL;
+            self.played_conts[ply] = None;
             self.hash_stack.push(pos.hash());
             let score = -self.negamax(&child, depth - 1 - reduction, ply + 1, -beta, -beta + 1);
             self.hash_stack.pop();
@@ -369,7 +393,22 @@ impl Searcher<'_> {
         let mut best_move = Move::NULL;
         let mut quiets_tried = MoveList::new();
         self.hash_stack.push(pos.hash());
-        let picker = MovePicker::new(pos, moves, tt_move, &self.killers[ply], &self.history);
+        let conts: Continuations = [
+            self.played_conts[ply - 1],
+            if ply >= 2 {
+                self.played_conts[ply - 2]
+            } else {
+                None
+            },
+        ];
+        let picker = MovePicker::new(
+            pos,
+            moves,
+            tt_move,
+            &self.killers[ply],
+            &self.history,
+            &conts,
+        );
         for (i, mv) in picker.enumerate() {
             // Late move pruning: near the horizon, give up once enough quiet
             // moves have failed. A line that is being mated keeps looking
@@ -383,6 +422,18 @@ impl Searcher<'_> {
             {
                 continue;
             }
+            // Futility pruning: near the horizon, a quiet move cannot lift a
+            // static evaluation this far below alpha.
+            if !pv_node
+                && !in_check
+                && depth <= FP_MAX_DEPTH
+                && best > -MATE_BOUND
+                && is_quiet(mv)
+                && static_eval + FP_BASE + FP_MARGIN * depth <= alpha
+            {
+                continue;
+            }
+            self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
             self.played[ply] = mv;
@@ -414,8 +465,7 @@ impl Searcher<'_> {
                     if alpha >= beta {
                         if is_quiet(mv) {
                             push_killer(&mut self.killers[ply], mv);
-                            self.history
-                                .update(pos.side_to_move(), mv, &quiets_tried, depth);
+                            self.history.update(pos, &conts, mv, &quiets_tried, depth);
                         }
                         break;
                     }
@@ -473,8 +523,15 @@ impl Searcher<'_> {
         }
 
         // Losing captures cannot beat standing pat; evasions are all searched.
-        let picker = MovePicker::new(pos, moves, Move::NULL, &NO_KILLERS, &self.history)
-            .skip_losing_captures(!in_check);
+        let picker = MovePicker::new(
+            pos,
+            moves,
+            Move::NULL,
+            &NO_KILLERS,
+            &self.history,
+            &[None; 2],
+        )
+        .skip_losing_captures(!in_check);
         for mv in picker {
             let mut child = *pos;
             child.make_move(mv);

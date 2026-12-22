@@ -17,6 +17,7 @@ use crate::ordering::{
     push_killer, score_move,
 };
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
+use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
 
 /// Progress report after each completed iteration.
@@ -59,6 +60,12 @@ const IIR_MIN_DEPTH: i32 = 4;
 const FP_MAX_DEPTH: i32 = 6;
 const FP_BASE: Score = 100;
 const FP_MARGIN: Score = 100;
+
+/// Pruning of moves that lose material: maximum depth, and tolerated loss
+/// per ply of depth for quiet and for noisy moves.
+const SEE_MAX_DEPTH: i32 = 6;
+const SEE_QUIET_MARGIN: i32 = 50;
+const SEE_NOISY_MARGIN: i32 = 90;
 
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
@@ -439,6 +446,25 @@ impl Searcher<'_> {
                 && static_eval + FP_BASE + FP_MARGIN * depth <= alpha
             {
                 picker.skip_quiets();
+                continue;
+            }
+            // Near the horizon, moves that lose too much material in the
+            // exchange on their target square are not worth a search.
+            if !pv_node
+                && !in_check
+                && depth <= SEE_MAX_DEPTH
+                && best > -MATE_BOUND
+                && !see_ge(
+                    pos,
+                    mv,
+                    -depth
+                        * if is_quiet(mv) {
+                            SEE_QUIET_MARGIN
+                        } else {
+                            SEE_NOISY_MARGIN
+                        },
+                )
+            {
                 continue;
             }
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));

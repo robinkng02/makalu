@@ -14,18 +14,18 @@
   <rect width="512" height="512" rx="104" fill="url(#sky)"/>
   <g stroke="#0e1828" stroke-width="10" stroke-linejoin="round" stroke-linecap="round">
     <!-- the mountain: sunlit and shaded face of the pyramid -->
-    <path d="M250 150 L196 238 L172 262 L118 376 H292 L262 290 Z" fill="#7f93ad"/>
-    <path d="M250 150 L262 290 L292 376 H396 L346 282 L322 262 Z" fill="#4a5f7d"/>
+    <path d="M252 70 L190 188 L166 236 L112 376 H292 L264 250 Z" fill="#7f93ad"/>
+    <path d="M252 70 L264 250 L292 376 H402 L348 246 L330 196 L300 128 Z" fill="#4a5f7d"/>
     <!-- snow on both faces -->
-    <path d="M250 150 L196 238 L172 262 L160 288 L190 274 L206 312 L234 276 L262 322 L262 290 Z" fill="#fffaf0"/>
-    <path d="M250 150 L262 290 L262 322 L284 280 L306 308 L324 282 L354 298 L346 282 L322 262 Z" fill="#c9d6e6"/>
-    <!-- crown, tilted on the summit -->
-    <g transform="translate(252 184) rotate(12)" fill="url(#gold)">
-      <path d="M-62 -8 L-78 -82 L-37 -50 L0 -102 L37 -50 L78 -82 L62 -8 Q0 12 -62 -8 Z"/>
-      <path d="M-66 -30 Q0 -10 66 -30" fill="none" stroke-width="7"/>
-      <circle cx="-78" cy="-86" r="11"/>
-      <circle cx="0" cy="-106" r="12"/>
-      <circle cx="78" cy="-86" r="11"/>
+    <path d="M252 70 L190 188 L166 236 L148 284 L180 268 L202 314 L232 276 L270 330 L264 250 Z" fill="#fffaf0"/>
+    <path d="M252 70 L264 250 L270 330 L292 282 L316 312 L336 280 L364 292 L348 246 L330 196 L300 128 Z" fill="#c9d6e6"/>
+    <!-- crown, slipped over the summit and tilted -->
+    <g transform="translate(252 238) rotate(9) scale(1.2)" fill="url(#gold)" stroke-width="8.4">
+      <path d="M-62 -8 L-76 -72 L-37 -42 L0 -84 L37 -42 L76 -72 L62 -8 Q0 14 -62 -8 Z"/>
+      <path d="M-66 -28 Q0 -6 66 -28" fill="none" stroke-width="6"/>
+      <circle cx="-76" cy="-76" r="10"/>
+      <circle cx="0" cy="-88" r="11"/>
+      <circle cx="76" cy="-76" r="10"/>
     </g>
     <!-- base of the chess piece -->
     <rect x="104" y="372" width="304" height="30" rx="15" fill="url(#ivory)"/>

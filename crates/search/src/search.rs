@@ -13,8 +13,8 @@ use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
-    Continuation, Continuations, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
-    push_killer, score_move,
+    Context, Continuation, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
+    push_killer, score_move, threats,
 };
 use crate::params;
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
@@ -562,21 +562,24 @@ impl Searcher<'_> {
         let mut quiets_tried = MoveList::new();
         let mut noisy_tried = MoveList::new();
         self.hash_stack.push(pos.hash());
-        let conts: Continuations = [
-            self.played_conts[ply - 1],
-            if ply >= 2 {
-                self.played_conts[ply - 2]
-            } else {
-                None
-            },
-        ];
+        let context = Context {
+            conts: [
+                self.played_conts[ply - 1],
+                if ply >= 2 {
+                    self.played_conts[ply - 2]
+                } else {
+                    None
+                },
+            ],
+            threats: threats(pos),
+        };
         let mut picker = MovePicker::new(
             pos,
             &mut moves,
             tt_move,
             &self.killers[ply],
             self.history,
-            &conts,
+            &context,
         );
         let mut picked = 0;
         while let Some(mv) = picker.next() {
@@ -640,7 +643,7 @@ impl Searcher<'_> {
             {
                 // Less for moves that did well before, more where a cutoff is
                 // expected or the position is getting worse.
-                let history = 100 * self.history.get(pos, mv, &conts) / params::lmr_history();
+                let history = 100 * self.history.get(pos, mv, &context) / params::lmr_history();
                 let hundredths = self.reductions.get(depth, i)
                     + i32::from(cut_node) * params::lmr_cut_node()
                     + i32::from(!improving) * params::lmr_not_improving()
@@ -666,7 +669,7 @@ impl Searcher<'_> {
                     if alpha >= beta {
                         if is_quiet(mv) {
                             push_killer(&mut self.killers[ply], mv);
-                            self.history.update(pos, &conts, mv, &quiets_tried, depth);
+                            self.history.update(pos, &context, mv, &quiets_tried, depth);
                         }
                         self.history.update_noisy(pos, mv, &noisy_tried, depth);
                         break;
@@ -729,7 +732,7 @@ impl Searcher<'_> {
             Move::NULL,
             &NO_KILLERS,
             self.history,
-            &[None; 2],
+            &Context::NONE,
         )
         .skip_losing_captures(true);
         let depth = depth - PROBCUT_REDUCTION;
@@ -807,7 +810,7 @@ impl Searcher<'_> {
             Move::NULL,
             &NO_KILLERS,
             self.history,
-            &[None; 2],
+            &Context::NONE,
         )
         .skip_losing_captures(!in_check);
         for mv in picker.by_ref() {

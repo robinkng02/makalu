@@ -183,7 +183,7 @@ def main() -> None:
     parser.add_argument("name", type=Path, help="output path without extension")
     parser.add_argument("data", type=Path, nargs="+")
     parser.add_argument("--hidden", type=int, default=256)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch", type=int, default=16_384)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--wdl", type=float, default=0.3, help="weight of the game result vs. the search score")

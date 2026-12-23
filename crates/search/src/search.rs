@@ -78,7 +78,7 @@ fn lmp_threshold(depth: i32) -> usize {
 /// Late move reductions apply from this depth and (0-based) move index on.
 const LMR_MIN_DEPTH: i32 = 3;
 const LMR_MIN_MOVES: usize = 3;
-/// History score per ply of reduction, and the most plies it can change.
+/// Most a history score changes a reduction, in hundredths of a ply.
 const LMR_HISTORY_MAX: i32 = 200;
 
 /// Late move reductions in hundredths of a ply, growing logarithmically with

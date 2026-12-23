@@ -51,6 +51,10 @@ const NO_EVAL: Score = -INFINITY;
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
+/// Aspiration windows: first depth to use them and initial half width.
+const ASPIRATION_MIN_DEPTH: i32 = 4;
+const ASPIRATION_DELTA: Score = 25;
+
 /// Reverse futility pruning: maximum depth and margin per ply of depth.
 const RFP_MAX_DEPTH: i32 = 6;
 const RFP_MARGIN: Score = 80;
@@ -100,6 +104,13 @@ impl Reductions {
 
     fn get(&self, depth: i32, index: usize) -> i32 {
         i32::from(self.0[depth.clamp(0, 63) as usize][index.min(63)])
+    }
+}
+
+/// Moves `mv` to the front, keeping the order of the others.
+fn move_to_front(moves: &mut [Move], mv: Move) {
+    if let Some(i) = moves.iter().position(|&m| m == mv) {
+        moves[..=i].rotate_right(1);
     }
 }
 
@@ -204,17 +215,17 @@ pub fn search(
     for depth in 1..=max_depth {
         // Search the previous best move first: it keeps the best line stable
         // and makes alpha-beta cut off more.
-        if let Some(i) = root_moves.iter().position(|&m| m == result.best_move) {
-            root_moves[..=i].rotate_right(1);
-        }
+        move_to_front(&mut root_moves, result.best_move);
         searcher.seldepth = 0;
-        let score = searcher.root(pos, &root_moves, depth as i32);
-        // The previous best move came first, so whatever an unfinished
-        // iteration preferred is at least as good.
-        let best_move = match searcher.pv.line(0).first() {
-            Some(&best) => best,
-            None => break,
+        let score = searcher.aspiration(pos, &mut root_moves, depth as i32, result.score);
+        // The first move is the previous best or the last to exceed a window,
+        // so whatever an unfinished search preferred to it is at least as
+        // good. Without such a move there is no new score either.
+        let (pv, score) = match searcher.pv.line(0) {
+            [] => (&root_moves[..1], result.score),
+            line => (line, score),
         };
+        let best_move = pv[0];
         if searcher.aborted && best_move == result.best_move {
             break;
         }
@@ -231,7 +242,7 @@ pub fn search(
             nodes: searcher.nodes,
             elapsed: searcher.start.elapsed(),
             hashfull: tt.hashfull(),
-            pv: searcher.pv.line(0),
+            pv,
         });
         if searcher.aborted {
             break;
@@ -275,12 +286,55 @@ struct Searcher<'a> {
 }
 
 impl Searcher<'_> {
-    fn root(&mut self, pos: &Position, moves: &[Move], depth: i32) -> Score {
+    /// Searches the root with a narrow window around the `previous` score,
+    /// which cuts off more, and widens it until the score fits.
+    fn aspiration(
+        &mut self,
+        pos: &Position,
+        moves: &mut [Move],
+        depth: i32,
+        previous: Score,
+    ) -> Score {
+        let mut delta = ASPIRATION_DELTA;
+        let (mut alpha, mut beta) = if depth >= ASPIRATION_MIN_DEPTH {
+            (
+                (previous - delta).max(-INFINITY),
+                (previous + delta).min(INFINITY),
+            )
+        } else {
+            (-INFINITY, INFINITY)
+        };
+        loop {
+            let score = self.root(pos, moves, depth, alpha, beta);
+            if self.aborted {
+                return score;
+            }
+            delta *= 2;
+            if score <= alpha {
+                alpha = (score - delta).max(-INFINITY);
+            } else if score >= beta {
+                beta = (score + delta).min(INFINITY);
+                move_to_front(moves, self.pv.line(0)[0]);
+            } else {
+                return score;
+            }
+        }
+    }
+
+    /// One root search. The PV is empty if no move beats `alpha`.
+    fn root(
+        &mut self,
+        pos: &Position,
+        moves: &[Move],
+        depth: i32,
+        mut alpha: Score,
+        beta: Score,
+    ) -> Score {
         self.pv.clear(0);
         self.nodes += 1;
         let first_node = self.nodes;
         let mut best_move_nodes = 0;
-        let (mut alpha, beta) = (-INFINITY, INFINITY);
+        let mut best = -INFINITY;
         self.hash_stack.push(pos.hash());
         for (i, &mv) in moves.iter().enumerate() {
             self.played_conts[0] = Some(continuation(moved_piece(pos, mv), mv.to()));
@@ -293,26 +347,30 @@ impl Searcher<'_> {
             if self.aborted {
                 break;
             }
+            best = best.max(score);
             if score > alpha {
                 alpha = score;
                 self.pv.update(0, mv);
                 best_move_nodes = self.nodes - nodes_before;
+                if alpha >= beta {
+                    break;
+                }
             }
         }
         let total = (self.nodes - first_node).max(1);
         self.best_move_share = best_move_nodes as f64 / total as f64;
         self.hash_stack.pop();
-        if !self.aborted {
-            self.tt.store(
-                pos.hash(),
-                self.pv.line(0)[0],
-                alpha,
-                depth,
-                Bound::Exact,
-                0,
-            );
+        if !self.aborted
+            && let Some(&best_move) = self.pv.line(0).first()
+        {
+            let bound = if best >= beta {
+                Bound::Lower
+            } else {
+                Bound::Exact
+            };
+            self.tt.store(pos.hash(), best_move, best, depth, bound, 0);
         }
-        alpha
+        best
     }
 
     /// Principal variation search: the first move gets the full window, the

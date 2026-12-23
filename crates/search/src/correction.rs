@@ -8,6 +8,7 @@
 
 use chess_core::{Color, PieceType, Position};
 
+use crate::params;
 use crate::score::{MATE_BOUND, Score};
 
 const INDEX_BITS: u32 = 14;
@@ -36,13 +37,15 @@ impl Correction {
             .zip(indices(pos))
             .map(|(table, index)| i32::from(table[side][index]))
             .sum();
-        (eval + sum / GRAIN).clamp(1 - MATE_BOUND, MATE_BOUND - 1)
+        (eval + sum * params::correction_weight() / (100 * GRAIN))
+            .clamp(1 - MATE_BOUND, MATE_BOUND - 1)
     }
 
     /// Learns that a search of `depth` found `error` more than evaluated.
     pub(crate) fn update(&mut self, pos: &Position, error: Score, depth: i32) {
         let side = pos.side_to_move().index();
-        let bonus = (error * depth * GRAIN / 128).clamp(-LIMIT / 4, LIMIT / 4);
+        let bonus =
+            (error * depth * GRAIN / params::correction_rate()).clamp(-LIMIT / 4, LIMIT / 4);
         for (table, index) in self.0.iter_mut().zip(indices(pos)) {
             let entry = &mut table[side][index];
             let value = i32::from(*entry);

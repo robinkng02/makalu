@@ -16,6 +16,7 @@ use crate::ordering::{
     Continuation, Continuations, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
     push_killer, score_move,
 };
+use crate::params;
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
@@ -53,11 +54,9 @@ const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
 /// Aspiration windows: first depth to use them and initial half width.
 const ASPIRATION_MIN_DEPTH: i32 = 4;
-const ASPIRATION_DELTA: Score = 25;
 
 /// Reverse futility pruning: maximum depth and margin per ply of depth.
 const RFP_MAX_DEPTH: i32 = 6;
-const RFP_MARGIN: Score = 80;
 
 /// Internal iterative reduction: from this depth on, a node without a
 /// transposition-table move is searched one ply shallower.
@@ -65,38 +64,36 @@ const IIR_MIN_DEPTH: i32 = 4;
 
 /// Futility pruning: maximum depth, and margin = base + per ply of depth.
 const FP_MAX_DEPTH: i32 = 6;
-const FP_BASE: Score = 100;
-const FP_MARGIN: Score = 100;
 
 /// Pruning of moves that lose material: maximum depth, and tolerated loss
 /// per ply of depth for quiet and for noisy moves.
 const SEE_MAX_DEPTH: i32 = 6;
-const SEE_QUIET_MARGIN: i32 = 50;
-const SEE_NOISY_MARGIN: i32 = 90;
 
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
-const fn lmp_threshold(depth: i32) -> usize {
-    (3 + depth * depth) as usize
+fn lmp_threshold(depth: i32) -> usize {
+    ((params::lmp_base() + params::lmp_factor() * depth * depth) / 100) as usize
 }
 
 /// Late move reductions apply from this depth and (0-based) move index on.
 const LMR_MIN_DEPTH: i32 = 3;
 const LMR_MIN_MOVES: usize = 3;
 /// History score per ply of reduction, and the most plies it can change.
-const LMR_HISTORY_DIVISOR: i32 = 8_192;
-const LMR_HISTORY_MAX: i32 = 2;
+const LMR_HISTORY_MAX: i32 = 200;
 
-/// Late move reductions in plies, growing logarithmically with depth and
-/// move index.
-struct Reductions([[u8; 64]; 64]);
+/// Late move reductions in hundredths of a ply, growing logarithmically with
+/// depth and move index.
+struct Reductions([[i16; 64]; 64]);
 
 impl Reductions {
     fn new() -> Reductions {
+        let base = f64::from(params::lmr_base());
+        let divisor = f64::from(params::lmr_divisor()) / 100.0;
         let mut table = [[0; 64]; 64];
         for (depth, row) in table.iter_mut().enumerate().skip(1) {
             for (index, entry) in row.iter_mut().enumerate().skip(1) {
-                *entry = (0.75 + (depth as f64).ln() * (index as f64).ln() / 2.25) as u8;
+                let logs = (depth as f64).ln() * (index as f64).ln();
+                *entry = (base + 100.0 * logs / divisor) as i16;
             }
         }
         Reductions(table)
@@ -295,7 +292,7 @@ impl Searcher<'_> {
         depth: i32,
         previous: Score,
     ) -> Score {
-        let mut delta = ASPIRATION_DELTA;
+        let mut delta = params::aspiration_delta();
         let (mut alpha, mut beta) = if depth >= ASPIRATION_MIN_DEPTH {
             (
                 (previous - delta).max(-INFINITY),
@@ -482,7 +479,7 @@ impl Searcher<'_> {
             && !in_check
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
-            && static_eval - RFP_MARGIN * depth >= beta
+            && static_eval - params::rfp_margin() * depth >= beta
         {
             return static_eval;
         }
@@ -497,7 +494,7 @@ impl Searcher<'_> {
             && has_non_pawn_material(pos)
             && static_eval >= beta
         {
-            let reduction = 3 + depth / 4;
+            let reduction = (params::nmp_base() + params::nmp_depth() * depth) / 100;
             let mut child = *pos;
             child.make_null_move();
             self.played[ply] = Move::NULL;
@@ -577,7 +574,7 @@ impl Searcher<'_> {
                 && depth <= FP_MAX_DEPTH
                 && best > -MATE_BOUND
                 && is_quiet(mv)
-                && static_eval + FP_BASE + FP_MARGIN * depth <= alpha
+                && static_eval + params::fp_base() + params::fp_margin() * depth <= alpha
             {
                 picker.skip_quiets();
                 continue;
@@ -593,9 +590,9 @@ impl Searcher<'_> {
                     mv,
                     -depth
                         * if is_quiet(mv) {
-                            SEE_QUIET_MARGIN
+                            params::see_quiet()
                         } else {
-                            SEE_NOISY_MARGIN
+                            params::see_noisy()
                         },
                 )
             {
@@ -615,14 +612,15 @@ impl Searcher<'_> {
             {
                 // Less for moves that did well before, more where a cutoff is
                 // expected or the position is getting worse.
-                let history = self.history.get(pos, mv, &conts) / LMR_HISTORY_DIVISOR;
-                let reduction =
-                    self.reductions.get(depth, i) + i32::from(cut_node) + i32::from(!improving)
-                        - i32::from(pv_node)
-                        - i32::from(self.killers[ply].contains(&mv))
-                        - history.clamp(-LMR_HISTORY_MAX, LMR_HISTORY_MAX);
+                let history = 100 * self.history.get(pos, mv, &conts) / params::lmr_history();
+                let hundredths = self.reductions.get(depth, i)
+                    + i32::from(cut_node) * params::lmr_cut_node()
+                    + i32::from(!improving) * params::lmr_not_improving()
+                    - i32::from(pv_node) * params::lmr_pv_node()
+                    - i32::from(self.killers[ply].contains(&mv)) * params::lmr_killer()
+                    - history.clamp(-LMR_HISTORY_MAX, LMR_HISTORY_MAX);
                 // Leave at least one ply, so it never drops into quiescence.
-                reduction.clamp(0, depth - 2)
+                (hundredths / 100).clamp(0, depth - 2)
             } else {
                 0
             };

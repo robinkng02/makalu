@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 description = "Game-tree search, evaluation and time management."
 
+[features]
+# Search parameters can be set at run time.
+tune = []
+
 [dependencies]
 chess-core = { path = "../chess-core" }
 

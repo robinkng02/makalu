@@ -12,6 +12,7 @@
 use chess_core::moves::MAX_MOVES;
 use chess_core::{Move, MoveList, Piece, PieceType, Position, Square};
 
+use crate::params;
 use crate::see::see_ge;
 
 const TT_MOVE: i32 = i32::MAX;
@@ -96,7 +97,7 @@ impl History {
         failed: &[Move],
         depth: i32,
     ) {
-        let bonus = (150 * depth).min(1_500);
+        let bonus = (params::history_bonus() * depth).min(params::history_max_bonus());
         self.apply(pos, conts, best, bonus);
         for &mv in failed {
             self.apply(pos, conts, mv, -bonus);

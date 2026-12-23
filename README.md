@@ -53,6 +53,9 @@ All training data comes from Makalu's own self-play.
 ./scripts/setup-tools.sh            # once: builds fastchess, downloads the opening book into tools/
 ./scripts/sprt.py dev               # working tree vs. dev, gainer bounds [0, 5]
 ./scripts/sprt.py main dev --elo0 -5 --elo1 0   # non-regression test between two revisions
+
+cargo build --release -p engine --features tune
+./scripts/spsa.py target/release/makalu spsa.json   # tunes the search parameters by self-play
 ```
 
 Every change that affects playing strength is merged only after passing an SPRT test. The bench node count is a fingerprint of the search: it changes only when search behaviour changes, so commits that modify the search state it in the message (`Bench: <nodes>`).

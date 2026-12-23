@@ -64,7 +64,7 @@ impl History {
     }
 
     /// Ordering score of the quiet move `mv` in `pos`.
-    fn get(&self, pos: &Position, mv: Move, conts: &Continuations) -> i32 {
+    pub(crate) fn get(&self, pos: &Position, mv: Move, conts: &Continuations) -> i32 {
         let side = pos.side_to_move().index();
         let butterfly = i32::from(self.butterfly[side][mv.from().index()][mv.to().index()]);
         let index = piece_square(moved_piece(pos, mv), mv.to());

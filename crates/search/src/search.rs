@@ -45,6 +45,9 @@ pub struct SearchResult {
 
 const NO_KILLERS: Killers = [Move::NULL; 2];
 
+/// Marks a ply without static evaluation.
+const NO_EVAL: Score = -INFINITY;
+
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
@@ -76,6 +79,9 @@ const fn lmp_threshold(depth: i32) -> usize {
 /// Late move reductions apply from this depth and (0-based) move index on.
 const LMR_MIN_DEPTH: i32 = 3;
 const LMR_MIN_MOVES: usize = 3;
+/// History score per ply of reduction, and the most plies it can change.
+const LMR_HISTORY_DIVISOR: i32 = 8_192;
+const LMR_HISTORY_MAX: i32 = 2;
 
 /// Late move reductions in plies, growing logarithmically with depth and
 /// move index.
@@ -167,6 +173,7 @@ pub fn search(
         correction: &mut memory.correction,
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
+        evals: [NO_EVAL; MAX_PLY],
         reductions: Reductions::new(),
         evaluator: Evaluator::new(),
     };
@@ -260,6 +267,9 @@ struct Searcher<'a> {
     played: [Move; MAX_PLY],
     /// Continuation context of the move at each ply; `None` for a null move.
     played_conts: [Continuation; MAX_PLY],
+    /// Static evaluation at each ply of the current path; `NO_EVAL` in
+    /// check and at the root.
+    evals: [Score; MAX_PLY],
     reductions: Reductions,
     evaluator: Evaluator,
 }
@@ -278,7 +288,8 @@ impl Searcher<'_> {
             child.make_move(mv);
             self.played[0] = mv;
             let nodes_before = self.nodes;
-            let score = self.search_child(&child, depth - 1, 1, alpha, beta, (i > 0).then_some(0));
+            let late = (i > 0).then_some(0);
+            let score = self.search_child(&child, depth - 1, 1, alpha, beta, late, false);
             if self.aborted {
                 break;
             }
@@ -310,8 +321,9 @@ impl Searcher<'_> {
     ///
     /// `late` is `None` for the first move, otherwise the late move
     /// reduction. A reduced move that beats alpha is first verified at full
-    /// depth.
+    /// depth. `cut_node` tells whether the parent is expected to fail high.
     /// Returns the score from the parent's point of view.
+    #[allow(clippy::too_many_arguments)]
     fn search_child(
         &mut self,
         child: &Position,
@@ -320,21 +332,24 @@ impl Searcher<'_> {
         alpha: Score,
         beta: Score,
         late: Option<i32>,
+        cut_node: bool,
     ) -> Score {
         let Some(reduction) = late else {
-            return -self.negamax(child, depth, ply, -beta, -alpha);
+            let child_cut = beta - alpha == 1 && !cut_node;
+            return -self.negamax(child, depth, ply, -beta, -alpha, child_cut);
         };
-        let mut score = -self.negamax(child, depth - reduction, ply, -alpha - 1, -alpha);
+        let mut score = -self.negamax(child, depth - reduction, ply, -alpha - 1, -alpha, true);
         if reduction > 0 && score > alpha && !self.aborted {
-            score = -self.negamax(child, depth, ply, -alpha - 1, -alpha);
+            score = -self.negamax(child, depth, ply, -alpha - 1, -alpha, !cut_node);
         }
         if score > alpha && score < beta && !self.aborted {
-            -self.negamax(child, depth, ply, -beta, -alpha)
+            -self.negamax(child, depth, ply, -beta, -alpha, false)
         } else {
             score
         }
     }
 
+    /// `cut_node`: the null window is expected to fail high.
     fn negamax(
         &mut self,
         pos: &Position,
@@ -342,6 +357,7 @@ impl Searcher<'_> {
         ply: usize,
         mut alpha: Score,
         beta: Score,
+        cut_node: bool,
     ) -> Score {
         // Before dropping into quiescence: a repetition reached by the last
         // move of the main search must still be scored as a draw.
@@ -390,12 +406,17 @@ impl Searcher<'_> {
         }
 
         let pv_node = beta - alpha > 1;
-        // Only the pruning below needs it, which skips these nodes.
-        let static_eval = if pv_node || in_check {
-            -INFINITY
+        let static_eval = if in_check {
+            NO_EVAL
         } else {
             self.static_eval(pos, ply)
         };
+        self.evals[ply] = static_eval;
+        // Improving: better than two plies ago, i.e. at our last move.
+        let improving = !in_check
+            && ply >= 2
+            && self.evals[ply - 2] != NO_EVAL
+            && static_eval > self.evals[ply - 2];
 
         // Reverse futility pruning: near the horizon, a position this far
         // above beta is not going to drop below it.
@@ -424,7 +445,14 @@ impl Searcher<'_> {
             self.played[ply] = Move::NULL;
             self.played_conts[ply] = None;
             self.hash_stack.push(pos.hash());
-            let score = -self.negamax(&child, depth - 1 - reduction, ply + 1, -beta, -beta + 1);
+            let score = -self.negamax(
+                &child,
+                depth - 1 - reduction,
+                ply + 1,
+                -beta,
+                -beta + 1,
+                !cut_node,
+            );
             self.hash_stack.pop();
             if self.aborted {
                 return 0;
@@ -526,14 +554,21 @@ impl Searcher<'_> {
                 && !in_check
                 && !child.in_check()
             {
-                let reduction = self.reductions.get(depth, i) - i32::from(pv_node);
+                // Less for moves that did well before, more where a cutoff is
+                // expected or the position is getting worse.
+                let history = self.history.get(pos, mv, &conts) / LMR_HISTORY_DIVISOR;
+                let reduction =
+                    self.reductions.get(depth, i) + i32::from(cut_node) + i32::from(!improving)
+                        - i32::from(pv_node)
+                        - i32::from(self.killers[ply].contains(&mv))
+                        - history.clamp(-LMR_HISTORY_MAX, LMR_HISTORY_MAX);
                 // Leave at least one ply, so it never drops into quiescence.
                 reduction.clamp(0, depth - 2)
             } else {
                 0
             };
             let late = (i > 0).then_some(reduction);
-            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late);
+            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late, cut_node);
             if self.aborted {
                 break;
             }

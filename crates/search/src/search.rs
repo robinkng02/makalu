@@ -535,6 +535,7 @@ impl Searcher<'_> {
         let mut best = -INFINITY;
         let mut best_move = Move::NULL;
         let mut quiets_tried = MoveList::new();
+        let mut noisy_tried = MoveList::new();
         self.hash_stack.push(pos.hash());
         let conts: Continuations = [
             self.played_conts[ply - 1],
@@ -641,12 +642,15 @@ impl Searcher<'_> {
                             push_killer(&mut self.killers[ply], mv);
                             self.history.update(pos, &conts, mv, &quiets_tried, depth);
                         }
+                        self.history.update_noisy(pos, mv, &noisy_tried, depth);
                         break;
                     }
                 }
             }
             if is_quiet(mv) {
                 quiets_tried.push(mv);
+            } else {
+                noisy_tried.push(mv);
             }
         }
         self.hash_stack.pop();

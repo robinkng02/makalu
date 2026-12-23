@@ -21,10 +21,17 @@ const NOISY_BASE: i32 = 1 << 20;
 const LOSING_PENALTY: i32 = 2 * NOISY_BASE;
 /// Killers sort below noisy moves and above any history score.
 const KILLER_BASE: i32 = 1 << 19;
-const UNDERPROMOTION: i32 = -NOISY_BASE;
+const UNDERPROMOTION: i32 = -NOISY_BASE - (1 << 11);
 
 /// Bound of the history scores; the gravity update never leaves it.
 const MAX_HISTORY: i32 = 16_384;
+
+/// Piece types a noisy move can take, plus none (promotion).
+const VICTIMS: usize = 6;
+/// Keeps noisy moves above `NOISY_BASE` whatever their history.
+const NOISY_OFFSET: i32 = 1 << 10;
+/// Noisy history score per point of ordering score (a pawn is 16).
+const NOISY_DIVISOR: i32 = 256;
 
 /// Number of (piece, destination) pairs.
 const PIECE_SQUARES: usize = 12 * 64;
@@ -53,6 +60,8 @@ fn piece_square(piece: Piece, to: Square) -> usize {
 pub(crate) struct History {
     butterfly: Box<[[[i16; 64]; 64]; 2]>,
     continuation: Box<[i16]>,
+    /// Captures and promotions by (piece, destination) and victim.
+    noisy: Box<[[i16; VICTIMS]; PIECE_SQUARES]>,
 }
 
 impl History {
@@ -60,6 +69,7 @@ impl History {
         History {
             butterfly: Box::new([[[0; 64]; 64]; 2]),
             continuation: vec![0; PIECE_SQUARES * PIECE_SQUARES].into_boxed_slice(),
+            noisy: Box::new([[0; VICTIMS]; PIECE_SQUARES]),
         }
     }
 
@@ -93,6 +103,27 @@ impl History {
         }
     }
 
+    fn get_noisy(&self, pos: &Position, mv: Move) -> i32 {
+        let index = piece_square(moved_piece(pos, mv), mv.to());
+        i32::from(self.noisy[index][victim(pos, mv)])
+    }
+
+    /// Rewards `best` if it is noisy, and penalises the noisy moves
+    /// searched before the cutoff at `depth`.
+    pub(crate) fn update_noisy(&mut self, pos: &Position, best: Move, failed: &[Move], depth: i32) {
+        let bonus = (150 * depth).min(1_500);
+        let mut apply = |mv, bonus| {
+            let index = piece_square(moved_piece(pos, mv), mv.to());
+            gravity(&mut self.noisy[index][victim(pos, mv)], bonus);
+        };
+        if !is_quiet(best) {
+            apply(best, bonus);
+        }
+        for &mv in failed {
+            apply(mv, -bonus);
+        }
+    }
+
     fn apply(&mut self, pos: &Position, conts: &Continuations, mv: Move, bonus: i32) {
         let side = pos.side_to_move().index();
         gravity(
@@ -112,6 +143,16 @@ fn gravity(entry: &mut i16, bonus: i32) {
     let value = i32::from(*entry);
     let value = value + bonus - value * bonus.abs() / MAX_HISTORY;
     *entry = value as i16;
+}
+
+/// Victim index of a noisy move; the king's stands for none.
+fn victim(pos: &Position, mv: Move) -> usize {
+    if mv.is_en_passant() {
+        return PieceType::Pawn.index();
+    }
+    pos.piece_on(mv.to())
+        .map_or(PieceType::King, |p| p.piece_type())
+        .index()
 }
 
 /// The piece `mv` moves in `pos`.
@@ -166,7 +207,7 @@ impl<'a> MovePicker<'a> {
             *score = if mv == tt_move {
                 TT_MOVE
             } else if !is_quiet(mv) {
-                score_move(pos, mv)
+                score_move(pos, mv) + NOISY_OFFSET + history.get_noisy(pos, mv) / NOISY_DIVISOR
             } else if mv == killers[0] {
                 KILLER_BASE + 1
             } else if mv == killers[1] {

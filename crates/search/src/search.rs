@@ -69,6 +69,12 @@ const FP_MAX_DEPTH: i32 = 6;
 /// per ply of depth for quiet and for noisy moves.
 const SEE_MAX_DEPTH: i32 = 6;
 
+/// ProbCut: minimum depth, how far above beta the shallower search must
+/// score, and how much shallower it is.
+const PROBCUT_MIN_DEPTH: i32 = 5;
+const PROBCUT_MARGIN: Score = 180;
+const PROBCUT_REDUCTION: i32 = 4;
+
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
 fn lmp_threshold(depth: i32) -> usize {
@@ -440,8 +446,13 @@ impl Searcher<'_> {
         }
 
         let mut tt_move = Move::NULL;
+        let probcut_beta = beta + PROBCUT_MARGIN;
+        let mut probcut_hopeless = false;
         if let Some(entry) = self.tt.probe(pos.hash(), ply) {
             tt_move = entry.mv;
+            probcut_hopeless = entry.depth >= depth - PROBCUT_REDUCTION
+                && entry.bound != Bound::Lower
+                && entry.score < probcut_beta;
             let cutoff = entry.depth >= depth
                 && match entry.bound {
                     Bound::Exact => true,
@@ -515,6 +526,23 @@ impl Searcher<'_> {
             if score >= beta {
                 // A mate found after passing is not proven for real moves.
                 return if score >= MATE_BOUND { beta } else { score };
+            }
+        }
+
+        // ProbCut: a capture that beats beta by a wide margin in a shallower
+        // search would almost certainly beat beta in the full one.
+        if !pv_node
+            && !in_check
+            && depth >= PROBCUT_MIN_DEPTH
+            && beta.abs() < MATE_BOUND
+            && !probcut_hopeless
+        {
+            let score = self.probcut(pos, depth, ply, probcut_beta, static_eval, cut_node);
+            if self.aborted {
+                return 0;
+            }
+            if let Some(score) = score {
+                return score;
             }
         }
 
@@ -680,6 +708,58 @@ impl Searcher<'_> {
             }
         }
         best
+    }
+
+    /// Score of the first capture or promotion that reaches `beta` in a
+    /// search `PROBCUT_REDUCTION` plies shallower than `depth`.
+    fn probcut(
+        &mut self,
+        pos: &Position,
+        depth: i32,
+        ply: usize,
+        beta: Score,
+        static_eval: Score,
+        cut_node: bool,
+    ) -> Option<Score> {
+        let mut moves = MoveList::new();
+        generate_noisy(pos, &mut moves);
+        let picker = MovePicker::new(
+            pos,
+            &mut moves,
+            Move::NULL,
+            &NO_KILLERS,
+            self.history,
+            &[None; 2],
+        )
+        .skip_losing_captures(true);
+        let depth = depth - PROBCUT_REDUCTION;
+        let mut found = None;
+        self.hash_stack.push(pos.hash());
+        for mv in picker {
+            if !see_ge(pos, mv, beta - static_eval) {
+                continue;
+            }
+            self.played[ply] = mv;
+            self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
+            let mut child = *pos;
+            child.make_move(mv);
+            // Quiescence search refutes most candidates cheaply.
+            let mut score = -self.quiescence(&child, ply + 1, -beta, -beta + 1);
+            if score >= beta && !self.aborted {
+                score = -self.negamax(&child, depth, ply + 1, -beta, -beta + 1, !cut_node);
+            }
+            if self.aborted {
+                break;
+            }
+            if score >= beta {
+                self.tt
+                    .store(pos.hash(), mv, score, depth + 1, Bound::Lower, ply);
+                found = Some(score);
+                break;
+            }
+        }
+        self.hash_stack.pop();
+        found
     }
 
     /// Network evaluation, corrected by what the search has learned.

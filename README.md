@@ -27,6 +27,7 @@ Key design decisions:
 cargo test                                         # unit tests + shallow perft (debug, invariants on)
 cargo test --release -p chess-core -- --ignored    # full perft suite
 cargo build --release
+./scripts/build-release.sh native makalu            # fastest build: tuned to this CPU and profile-guided
 ./target/release/makalu bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
 ./target/release/makalu perftbench                 # move generation benchmark, fails on wrong counts
 ./target/release/makalu datagen <file> <positions> [threads] [seed]   # self-play training data

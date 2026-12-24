@@ -58,6 +58,11 @@ const ASPIRATION_MIN_DEPTH: i32 = 4;
 /// Reverse futility pruning: maximum depth and margin per ply of depth.
 const RFP_MAX_DEPTH: i32 = 6;
 
+/// Razoring: maximum depth, and margin = base + per squared ply of depth.
+const RAZOR_MAX_DEPTH: i32 = 4;
+const RAZOR_BASE: Score = 200;
+const RAZOR_MARGIN: Score = 100;
+
 /// Internal iterative reduction: from this depth on, a node without a
 /// transposition-table move is searched one ply shallower.
 const IIR_MIN_DEPTH: i32 = 4;
@@ -493,6 +498,20 @@ impl Searcher<'_> {
             && static_eval - params::rfp_margin() * depth >= beta
         {
             return static_eval;
+        }
+
+        // Razoring: this far below alpha only a capture can help, and
+        // quiescence search tells whether one does.
+        if !pv_node
+            && !in_check
+            && depth <= RAZOR_MAX_DEPTH
+            && alpha.abs() < MATE_BOUND
+            && static_eval + RAZOR_BASE + RAZOR_MARGIN * depth * depth <= alpha
+        {
+            let score = self.quiescence(pos, ply, alpha, beta);
+            if score <= alpha || self.aborted {
+                return score;
+            }
         }
 
         // Null-move pruning: if the opponent cannot punish passing, a real

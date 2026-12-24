@@ -34,7 +34,7 @@ cargo build --release
 ./target/release/makalu                            # UCI mode
 ```
 
-UCI options: `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
+UCI options: `Hash`, `Threads`, `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
 
 ## Training a network
 

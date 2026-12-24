@@ -51,7 +51,7 @@ pub fn search(depth: u32) {
         // Fresh tables per position keep the node count deterministic.
         tt.clear();
         memory.clear();
-        nodes += search::search(&pos, &[], &limits, &stop, &tt, &mut memory, |_| {}).nodes;
+        nodes += search::search(&pos, &[], &limits, &stop, &tt, &mut memory, &mut [], |_| {}).nodes;
     }
     let secs = start.elapsed().as_secs_f64();
     println!(

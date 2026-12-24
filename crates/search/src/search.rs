@@ -3,7 +3,8 @@
 //! Every enhancement is added separately and must prove its value in an
 //! SPRT test.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use chess_core::movegen::{generate_all, generate_noisy};
@@ -165,6 +166,12 @@ const POLL_INTERVAL: u64 = 1024;
 /// result of the last completed iteration is returned. `tt` and `memory`
 /// persist across the searches of a game; table entries of earlier searches
 /// are aged, not cleared.
+///
+/// `memory` is the memory of this thread. Each of the `helpers` adds a
+/// thread that searches the same position on its own; they cooperate only
+/// through `tt`, where each finds the results of the others. The limits
+/// apply to this thread, which also decides on the move.
+#[allow(clippy::too_many_arguments)]
 pub fn search(
     pos: &Position,
     history: &[u64],
@@ -172,11 +179,46 @@ pub fn search(
     stop: &AtomicBool,
     tt: &TranspositionTable,
     memory: &mut Memory,
-    mut report: impl FnMut(&SearchInfo),
+    helpers: &mut [Memory],
+    report: impl FnMut(&SearchInfo),
 ) -> SearchResult {
     tt.new_search();
+    let helper_nodes = AtomicU64::new(0);
+    let helpers_stop = AtomicBool::new(false);
+    let mut result = thread::scope(|scope| {
+        for memory in helpers {
+            let (nodes, stop) = (&helper_nodes, &helpers_stop);
+            scope.spawn(move || {
+                let limits = SearchLimits::default();
+                iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
+            });
+        }
+        let nodes = &helper_nodes;
+        let result = iterate(pos, history, limits, stop, tt, memory, nodes, false, report);
+        helpers_stop.store(true, Ordering::Relaxed);
+        result
+    });
+    result.nodes += helper_nodes.load(Ordering::Relaxed);
+    result
+}
+
+/// Iterative deepening of one thread. A helper adds its nodes to
+/// `helper_nodes`, the main thread includes them in its reports.
+#[allow(clippy::too_many_arguments)]
+fn iterate(
+    pos: &Position,
+    history: &[u64],
+    limits: &SearchLimits,
+    stop: &AtomicBool,
+    tt: &TranspositionTable,
+    memory: &mut Memory,
+    helper_nodes: &AtomicU64,
+    is_helper: bool,
+    mut report: impl FnMut(&SearchInfo),
+) -> SearchResult {
     let mut searcher = Searcher {
         stop,
+        shared_nodes: is_helper.then_some(helper_nodes),
         tt,
         node_limit: limits.nodes.unwrap_or(u64::MAX),
         deadlines: limits.deadlines(pos.side_to_move()),
@@ -247,7 +289,7 @@ pub fn search(
             depth,
             seldepth: searcher.seldepth,
             score,
-            nodes: searcher.nodes,
+            nodes: searcher.nodes + helper_nodes.load(Ordering::Relaxed),
             elapsed: searcher.start.elapsed(),
             hashfull: tt.hashfull(),
             pv,
@@ -265,6 +307,8 @@ pub fn search(
 
 struct Searcher<'a> {
     stop: &'a AtomicBool,
+    /// Where a helper thread counts its nodes.
+    shared_nodes: Option<&'a AtomicU64>,
     tt: &'a TranspositionTable,
     node_limit: u64,
     deadlines: Deadlines,
@@ -872,6 +916,9 @@ impl Searcher<'_> {
         if self.nodes >= self.node_limit {
             self.aborted = true;
         } else if self.nodes.is_multiple_of(POLL_INTERVAL) {
+            if let Some(shared) = self.shared_nodes {
+                shared.fetch_add(POLL_INTERVAL, Ordering::Relaxed);
+            }
             let hard_expired = self
                 .deadlines
                 .hard

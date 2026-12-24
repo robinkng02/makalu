@@ -16,7 +16,7 @@ use chess_core::perft::divide;
 use search::tt::{DEFAULT_HASH_MB, MAX_HASH_MB};
 use search::{Memory, SearchInfo, SearchLimits, TranspositionTable, score};
 
-const NAME: &str = concat!("Kingster ", env!("CARGO_PKG_VERSION"));
+const NAME: &str = concat!("Makalu ", env!("CARGO_PKG_VERSION"));
 const AUTHOR: &str = "Robin";
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
@@ -160,6 +160,13 @@ impl<W: Write + Send + 'static> Uci<W> {
         self.send(format_args!(
             "option name UCI_Chess960 type check default false"
         ))?;
+        #[cfg(feature = "tune")]
+        for p in search::params::ALL {
+            self.send(format_args!(
+                "option name {} type spin default {} min {} max {}",
+                p.name, p.default, p.min, p.max
+            ))?;
+        }
         self.send(format_args!("uciok"))
     }
 
@@ -192,7 +199,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 .filter(|ms| *ms <= MAX_MOVE_OVERHEAD_MS)
                 .ok_or_else(|| format!("invalid value '{value}' for Move Overhead"))?;
             self.move_overhead = Duration::from_millis(ms);
-        } else {
+        } else if !set_parameter(name, value)? {
             return Err(format!("unknown option '{name}'"));
         }
         Ok(())
@@ -361,6 +368,24 @@ impl fmt::Display for InfoLine<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Sets a search parameter; `false` if there is none of that name.
+#[cfg(feature = "tune")]
+fn set_parameter(name: &str, value: &str) -> Result<bool, String> {
+    let Some(param) = search::params::ALL.iter().find(|p| p.name == name) else {
+        return Ok(false);
+    };
+    let value = value
+        .parse()
+        .map_err(|_| format!("invalid value '{value}' for {name}"))?;
+    param.set(value);
+    Ok(true)
+}
+
+#[cfg(not(feature = "tune"))]
+fn set_parameter(_: &str, _: &str) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg(test)]

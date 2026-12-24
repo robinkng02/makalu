@@ -11,7 +11,7 @@ mod uci;
 use std::process::ExitCode;
 
 const USAGE: &str =
-    "usage: kingster [bench [depth] | perftbench | datagen <file> <positions> [threads] [seed]]";
+    "usage: makalu [bench [depth] | perftbench | datagen <file> <positions> [threads] [seed]]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

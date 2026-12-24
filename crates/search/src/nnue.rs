@@ -1,4 +1,4 @@
-//! Neural network evaluation: (768 -> 256) x 2 -> 8 with SCReLU activation.
+//! Neural network evaluation: (768 -> 384) x 2 -> 8 with SCReLU activation.
 //!
 //! The 768 inputs are piece type x own/opponent x square. The first layer
 //! ("accumulator") sees the board once from each colour's side. Since a move
@@ -18,14 +18,14 @@ use chess_core::{Bitboard, Color, PieceType, Position};
 use crate::score::{DRAW, MATE_BOUND, MAX_PLY, Score};
 
 const INPUTS: usize = 768;
-const HIDDEN: usize = 256;
+const HIDDEN: usize = 384;
 const BUCKETS: usize = 8;
 
 /// Quantisation factors of the first layer and of the output weights.
 const QA: i32 = 255;
 const QB: i32 = 64;
 
-static FILE: &[u8] = include_bytes!("../kingster.nnue");
+static FILE: &[u8] = include_bytes!("../makalu.nnue");
 static NETWORK: LazyLock<Box<Network>> = LazyLock::new(|| Network::parse(FILE));
 
 struct Network {

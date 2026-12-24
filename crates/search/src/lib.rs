@@ -5,6 +5,7 @@ mod correction;
 pub mod limits;
 pub mod nnue;
 mod ordering;
+pub mod params;
 pub mod score;
 mod search;
 mod see;

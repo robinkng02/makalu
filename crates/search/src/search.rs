@@ -13,9 +13,10 @@ use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
-    Continuation, Continuations, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
-    push_killer, score_move,
+    Context, Continuation, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
+    push_killer, score_move, threats,
 };
+use crate::params;
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
@@ -45,12 +46,22 @@ pub struct SearchResult {
 
 const NO_KILLERS: Killers = [Move::NULL; 2];
 
+/// Marks a ply without static evaluation.
+const NO_EVAL: Score = -INFINITY;
+
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
+/// Aspiration windows: first depth to use them and initial half width.
+const ASPIRATION_MIN_DEPTH: i32 = 4;
+
 /// Reverse futility pruning: maximum depth and margin per ply of depth.
 const RFP_MAX_DEPTH: i32 = 6;
-const RFP_MARGIN: Score = 80;
+
+/// Razoring: maximum depth, and margin = base + per squared ply of depth.
+const RAZOR_MAX_DEPTH: i32 = 4;
+const RAZOR_BASE: Score = 200;
+const RAZOR_MARGIN: Score = 100;
 
 /// Internal iterative reduction: from this depth on, a node without a
 /// transposition-table move is searched one ply shallower.
@@ -58,35 +69,42 @@ const IIR_MIN_DEPTH: i32 = 4;
 
 /// Futility pruning: maximum depth, and margin = base + per ply of depth.
 const FP_MAX_DEPTH: i32 = 6;
-const FP_BASE: Score = 100;
-const FP_MARGIN: Score = 100;
 
 /// Pruning of moves that lose material: maximum depth, and tolerated loss
 /// per ply of depth for quiet and for noisy moves.
 const SEE_MAX_DEPTH: i32 = 6;
-const SEE_QUIET_MARGIN: i32 = 50;
-const SEE_NOISY_MARGIN: i32 = 90;
+
+/// ProbCut: minimum depth, how far above beta the shallower search must
+/// score, and how much shallower it is.
+const PROBCUT_MIN_DEPTH: i32 = 5;
+const PROBCUT_MARGIN: Score = 180;
+const PROBCUT_REDUCTION: i32 = 4;
 
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
-const fn lmp_threshold(depth: i32) -> usize {
-    (3 + depth * depth) as usize
+fn lmp_threshold(depth: i32) -> usize {
+    ((params::lmp_base() + params::lmp_factor() * depth * depth) / 100) as usize
 }
 
 /// Late move reductions apply from this depth and (0-based) move index on.
 const LMR_MIN_DEPTH: i32 = 3;
 const LMR_MIN_MOVES: usize = 3;
+/// Most a history score changes a reduction, in hundredths of a ply.
+const LMR_HISTORY_MAX: i32 = 200;
 
-/// Late move reductions in plies, growing logarithmically with depth and
-/// move index.
-struct Reductions([[u8; 64]; 64]);
+/// Late move reductions in hundredths of a ply, growing logarithmically with
+/// depth and move index.
+struct Reductions([[i16; 64]; 64]);
 
 impl Reductions {
     fn new() -> Reductions {
+        let base = f64::from(params::lmr_base());
+        let divisor = f64::from(params::lmr_divisor()) / 100.0;
         let mut table = [[0; 64]; 64];
         for (depth, row) in table.iter_mut().enumerate().skip(1) {
             for (index, entry) in row.iter_mut().enumerate().skip(1) {
-                *entry = (0.75 + (depth as f64).ln() * (index as f64).ln() / 2.25) as u8;
+                let logs = (depth as f64).ln() * (index as f64).ln();
+                *entry = (base + 100.0 * logs / divisor) as i16;
             }
         }
         Reductions(table)
@@ -94,6 +112,13 @@ impl Reductions {
 
     fn get(&self, depth: i32, index: usize) -> i32 {
         i32::from(self.0[depth.clamp(0, 63) as usize][index.min(63)])
+    }
+}
+
+/// Moves `mv` to the front, keeping the order of the others.
+fn move_to_front(moves: &mut [Move], mv: Move) {
+    if let Some(i) = moves.iter().position(|&m| m == mv) {
+        moves[..=i].rotate_right(1);
     }
 }
 
@@ -167,6 +192,7 @@ pub fn search(
         correction: &mut memory.correction,
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
+        evals: [NO_EVAL; MAX_PLY],
         reductions: Reductions::new(),
         evaluator: Evaluator::new(),
     };
@@ -197,23 +223,24 @@ pub fn search(
     for depth in 1..=max_depth {
         // Search the previous best move first: it keeps the best line stable
         // and makes alpha-beta cut off more.
-        if let Some(i) = root_moves.iter().position(|&m| m == result.best_move) {
-            root_moves[..=i].rotate_right(1);
-        }
+        move_to_front(&mut root_moves, result.best_move);
         searcher.seldepth = 0;
-        let score = searcher.root(pos, &root_moves, depth as i32);
-        if searcher.aborted {
-            // The previous best move came first, so whatever the unfinished
-            // iteration preferred is at least as good.
-            if let Some(&best) = searcher.pv.line(0).first() {
-                result.best_move = best;
-            }
+        let score = searcher.aspiration(pos, &mut root_moves, depth as i32, result.score);
+        // The first move is the previous best or the last to exceed a window,
+        // so whatever an unfinished search preferred to it is at least as
+        // good. Without such a move there is no new score either.
+        let (pv, score) = match searcher.pv.line(0) {
+            [] => (&root_moves[..1], result.score),
+            line => (line, score),
+        };
+        let best_move = pv[0];
+        if searcher.aborted && best_move == result.best_move {
             break;
         }
         result = SearchResult {
-            best_move: searcher.pv.line(0)[0],
+            best_move,
             score,
-            depth,
+            depth: depth - u32::from(searcher.aborted),
             nodes: searcher.nodes,
         };
         report(&SearchInfo {
@@ -223,8 +250,11 @@ pub fn search(
             nodes: searcher.nodes,
             elapsed: searcher.start.elapsed(),
             hashfull: tt.hashfull(),
-            pv: searcher.pv.line(0),
+            pv,
         });
+        if searcher.aborted {
+            break;
+        }
         if searcher.soft_limit_reached() {
             break;
         }
@@ -256,17 +286,63 @@ struct Searcher<'a> {
     played: [Move; MAX_PLY],
     /// Continuation context of the move at each ply; `None` for a null move.
     played_conts: [Continuation; MAX_PLY],
+    /// Static evaluation at each ply of the current path; `NO_EVAL` in
+    /// check and at the root.
+    evals: [Score; MAX_PLY],
     reductions: Reductions,
     evaluator: Evaluator,
 }
 
 impl Searcher<'_> {
-    fn root(&mut self, pos: &Position, moves: &[Move], depth: i32) -> Score {
+    /// Searches the root with a narrow window around the `previous` score,
+    /// which cuts off more, and widens it until the score fits.
+    fn aspiration(
+        &mut self,
+        pos: &Position,
+        moves: &mut [Move],
+        depth: i32,
+        previous: Score,
+    ) -> Score {
+        let mut delta = params::aspiration_delta();
+        let (mut alpha, mut beta) = if depth >= ASPIRATION_MIN_DEPTH {
+            (
+                (previous - delta).max(-INFINITY),
+                (previous + delta).min(INFINITY),
+            )
+        } else {
+            (-INFINITY, INFINITY)
+        };
+        loop {
+            let score = self.root(pos, moves, depth, alpha, beta);
+            if self.aborted {
+                return score;
+            }
+            delta *= 2;
+            if score <= alpha {
+                alpha = (score - delta).max(-INFINITY);
+            } else if score >= beta {
+                beta = (score + delta).min(INFINITY);
+                move_to_front(moves, self.pv.line(0)[0]);
+            } else {
+                return score;
+            }
+        }
+    }
+
+    /// One root search. The PV is empty if no move beats `alpha`.
+    fn root(
+        &mut self,
+        pos: &Position,
+        moves: &[Move],
+        depth: i32,
+        mut alpha: Score,
+        beta: Score,
+    ) -> Score {
         self.pv.clear(0);
         self.nodes += 1;
         let first_node = self.nodes;
         let mut best_move_nodes = 0;
-        let (mut alpha, beta) = (-INFINITY, INFINITY);
+        let mut best = -INFINITY;
         self.hash_stack.push(pos.hash());
         for (i, &mv) in moves.iter().enumerate() {
             self.played_conts[0] = Some(continuation(moved_piece(pos, mv), mv.to()));
@@ -274,30 +350,35 @@ impl Searcher<'_> {
             child.make_move(mv);
             self.played[0] = mv;
             let nodes_before = self.nodes;
-            let score = self.search_child(&child, depth - 1, 1, alpha, beta, (i > 0).then_some(0));
+            let late = (i > 0).then_some(0);
+            let score = self.search_child(&child, depth - 1, 1, alpha, beta, late, false);
             if self.aborted {
                 break;
             }
+            best = best.max(score);
             if score > alpha {
                 alpha = score;
                 self.pv.update(0, mv);
                 best_move_nodes = self.nodes - nodes_before;
+                if alpha >= beta {
+                    break;
+                }
             }
         }
         let total = (self.nodes - first_node).max(1);
         self.best_move_share = best_move_nodes as f64 / total as f64;
         self.hash_stack.pop();
-        if !self.aborted {
-            self.tt.store(
-                pos.hash(),
-                self.pv.line(0)[0],
-                alpha,
-                depth,
-                Bound::Exact,
-                0,
-            );
+        if !self.aborted
+            && let Some(&best_move) = self.pv.line(0).first()
+        {
+            let bound = if best >= beta {
+                Bound::Lower
+            } else {
+                Bound::Exact
+            };
+            self.tt.store(pos.hash(), best_move, best, depth, bound, 0);
         }
-        alpha
+        best
     }
 
     /// Principal variation search: the first move gets the full window, the
@@ -306,8 +387,9 @@ impl Searcher<'_> {
     ///
     /// `late` is `None` for the first move, otherwise the late move
     /// reduction. A reduced move that beats alpha is first verified at full
-    /// depth.
+    /// depth. `cut_node` tells whether the parent is expected to fail high.
     /// Returns the score from the parent's point of view.
+    #[allow(clippy::too_many_arguments)]
     fn search_child(
         &mut self,
         child: &Position,
@@ -316,21 +398,24 @@ impl Searcher<'_> {
         alpha: Score,
         beta: Score,
         late: Option<i32>,
+        cut_node: bool,
     ) -> Score {
         let Some(reduction) = late else {
-            return -self.negamax(child, depth, ply, -beta, -alpha);
+            let child_cut = beta - alpha == 1 && !cut_node;
+            return -self.negamax(child, depth, ply, -beta, -alpha, child_cut);
         };
-        let mut score = -self.negamax(child, depth - reduction, ply, -alpha - 1, -alpha);
+        let mut score = -self.negamax(child, depth - reduction, ply, -alpha - 1, -alpha, true);
         if reduction > 0 && score > alpha && !self.aborted {
-            score = -self.negamax(child, depth, ply, -alpha - 1, -alpha);
+            score = -self.negamax(child, depth, ply, -alpha - 1, -alpha, !cut_node);
         }
         if score > alpha && score < beta && !self.aborted {
-            -self.negamax(child, depth, ply, -beta, -alpha)
+            -self.negamax(child, depth, ply, -beta, -alpha, false)
         } else {
             score
         }
     }
 
+    /// `cut_node`: the null window is expected to fail high.
     fn negamax(
         &mut self,
         pos: &Position,
@@ -338,6 +423,7 @@ impl Searcher<'_> {
         ply: usize,
         mut alpha: Score,
         beta: Score,
+        cut_node: bool,
     ) -> Score {
         // Before dropping into quiescence: a repetition reached by the last
         // move of the main search must still be scored as a draw.
@@ -365,8 +451,13 @@ impl Searcher<'_> {
         }
 
         let mut tt_move = Move::NULL;
+        let probcut_beta = beta + PROBCUT_MARGIN;
+        let mut probcut_hopeless = false;
         if let Some(entry) = self.tt.probe(pos.hash(), ply) {
             tt_move = entry.mv;
+            probcut_hopeless = entry.depth >= depth - PROBCUT_REDUCTION
+                && entry.bound != Bound::Lower
+                && entry.score < probcut_beta;
             let cutoff = entry.depth >= depth
                 && match entry.bound {
                     Bound::Exact => true,
@@ -386,12 +477,17 @@ impl Searcher<'_> {
         }
 
         let pv_node = beta - alpha > 1;
-        // Only the pruning below needs it, which skips these nodes.
-        let static_eval = if pv_node || in_check {
-            -INFINITY
+        let static_eval = if in_check {
+            NO_EVAL
         } else {
             self.static_eval(pos, ply)
         };
+        self.evals[ply] = static_eval;
+        // Improving: better than two plies ago, i.e. at our last move.
+        let improving = !in_check
+            && ply >= 2
+            && self.evals[ply - 2] != NO_EVAL
+            && static_eval > self.evals[ply - 2];
 
         // Reverse futility pruning: near the horizon, a position this far
         // above beta is not going to drop below it.
@@ -399,9 +495,23 @@ impl Searcher<'_> {
             && !in_check
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
-            && static_eval - RFP_MARGIN * depth >= beta
+            && static_eval - params::rfp_margin() * depth >= beta
         {
             return static_eval;
+        }
+
+        // Razoring: this far below alpha only a capture can help, and
+        // quiescence search tells whether one does.
+        if !pv_node
+            && !in_check
+            && depth <= RAZOR_MAX_DEPTH
+            && alpha.abs() < MATE_BOUND
+            && static_eval + RAZOR_BASE + RAZOR_MARGIN * depth * depth <= alpha
+        {
+            let score = self.quiescence(pos, ply, alpha, beta);
+            if score <= alpha || self.aborted {
+                return score;
+            }
         }
 
         // Null-move pruning: if the opponent cannot punish passing, a real
@@ -414,13 +524,20 @@ impl Searcher<'_> {
             && has_non_pawn_material(pos)
             && static_eval >= beta
         {
-            let reduction = 3 + depth / 4;
+            let reduction = (params::nmp_base() + params::nmp_depth() * depth) / 100;
             let mut child = *pos;
             child.make_null_move();
             self.played[ply] = Move::NULL;
             self.played_conts[ply] = None;
             self.hash_stack.push(pos.hash());
-            let score = -self.negamax(&child, depth - 1 - reduction, ply + 1, -beta, -beta + 1);
+            let score = -self.negamax(
+                &child,
+                depth - 1 - reduction,
+                ply + 1,
+                -beta,
+                -beta + 1,
+                !cut_node,
+            );
             self.hash_stack.pop();
             if self.aborted {
                 return 0;
@@ -428,6 +545,23 @@ impl Searcher<'_> {
             if score >= beta {
                 // A mate found after passing is not proven for real moves.
                 return if score >= MATE_BOUND { beta } else { score };
+            }
+        }
+
+        // ProbCut: a capture that beats beta by a wide margin in a shallower
+        // search would almost certainly beat beta in the full one.
+        if !pv_node
+            && !in_check
+            && depth >= PROBCUT_MIN_DEPTH
+            && beta.abs() < MATE_BOUND
+            && !probcut_hopeless
+        {
+            let score = self.probcut(pos, depth, ply, probcut_beta, static_eval, cut_node);
+            if self.aborted {
+                return 0;
+            }
+            if let Some(score) = score {
+                return score;
             }
         }
 
@@ -445,22 +579,26 @@ impl Searcher<'_> {
         let mut best = -INFINITY;
         let mut best_move = Move::NULL;
         let mut quiets_tried = MoveList::new();
+        let mut noisy_tried = MoveList::new();
         self.hash_stack.push(pos.hash());
-        let conts: Continuations = [
-            self.played_conts[ply - 1],
-            if ply >= 2 {
-                self.played_conts[ply - 2]
-            } else {
-                None
-            },
-        ];
+        let context = Context {
+            conts: [
+                self.played_conts[ply - 1],
+                if ply >= 2 {
+                    self.played_conts[ply - 2]
+                } else {
+                    None
+                },
+            ],
+            threats: threats(pos),
+        };
         let mut picker = MovePicker::new(
             pos,
             &mut moves,
             tt_move,
             &self.killers[ply],
             self.history,
-            &conts,
+            &context,
         );
         let mut picked = 0;
         while let Some(mv) = picker.next() {
@@ -486,7 +624,7 @@ impl Searcher<'_> {
                 && depth <= FP_MAX_DEPTH
                 && best > -MATE_BOUND
                 && is_quiet(mv)
-                && static_eval + FP_BASE + FP_MARGIN * depth <= alpha
+                && static_eval + params::fp_base() + params::fp_margin() * depth <= alpha
             {
                 picker.skip_quiets();
                 continue;
@@ -502,9 +640,9 @@ impl Searcher<'_> {
                     mv,
                     -depth
                         * if is_quiet(mv) {
-                            SEE_QUIET_MARGIN
+                            params::see_quiet()
                         } else {
-                            SEE_NOISY_MARGIN
+                            params::see_noisy()
                         },
                 )
             {
@@ -522,14 +660,22 @@ impl Searcher<'_> {
                 && !in_check
                 && !child.in_check()
             {
-                let reduction = self.reductions.get(depth, i) - i32::from(pv_node);
+                // Less for moves that did well before, more where a cutoff is
+                // expected or the position is getting worse.
+                let history = 100 * self.history.get(pos, mv, &context) / params::lmr_history();
+                let hundredths = self.reductions.get(depth, i)
+                    + i32::from(cut_node) * params::lmr_cut_node()
+                    + i32::from(!improving) * params::lmr_not_improving()
+                    - i32::from(pv_node) * params::lmr_pv_node()
+                    - i32::from(self.killers[ply].contains(&mv)) * params::lmr_killer()
+                    - history.clamp(-LMR_HISTORY_MAX, LMR_HISTORY_MAX);
                 // Leave at least one ply, so it never drops into quiescence.
-                reduction.clamp(0, depth - 2)
+                (hundredths / 100).clamp(0, depth - 2)
             } else {
                 0
             };
             let late = (i > 0).then_some(reduction);
-            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late);
+            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late, cut_node);
             if self.aborted {
                 break;
             }
@@ -542,14 +688,17 @@ impl Searcher<'_> {
                     if alpha >= beta {
                         if is_quiet(mv) {
                             push_killer(&mut self.killers[ply], mv);
-                            self.history.update(pos, &conts, mv, &quiets_tried, depth);
+                            self.history.update(pos, &context, mv, &quiets_tried, depth);
                         }
+                        self.history.update_noisy(pos, mv, &noisy_tried, depth);
                         break;
                     }
                 }
             }
             if is_quiet(mv) {
                 quiets_tried.push(mv);
+            } else {
+                noisy_tried.push(mv);
             }
         }
         self.hash_stack.pop();
@@ -581,6 +730,58 @@ impl Searcher<'_> {
             }
         }
         best
+    }
+
+    /// Score of the first capture or promotion that reaches `beta` in a
+    /// search `PROBCUT_REDUCTION` plies shallower than `depth`.
+    fn probcut(
+        &mut self,
+        pos: &Position,
+        depth: i32,
+        ply: usize,
+        beta: Score,
+        static_eval: Score,
+        cut_node: bool,
+    ) -> Option<Score> {
+        let mut moves = MoveList::new();
+        generate_noisy(pos, &mut moves);
+        let picker = MovePicker::new(
+            pos,
+            &mut moves,
+            Move::NULL,
+            &NO_KILLERS,
+            self.history,
+            &Context::NONE,
+        )
+        .skip_losing_captures(true);
+        let depth = depth - PROBCUT_REDUCTION;
+        let mut found = None;
+        self.hash_stack.push(pos.hash());
+        for mv in picker {
+            if !see_ge(pos, mv, beta - static_eval) {
+                continue;
+            }
+            self.played[ply] = mv;
+            self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
+            let mut child = *pos;
+            child.make_move(mv);
+            // Quiescence search refutes most candidates cheaply.
+            let mut score = -self.quiescence(&child, ply + 1, -beta, -beta + 1);
+            if score >= beta && !self.aborted {
+                score = -self.negamax(&child, depth, ply + 1, -beta, -beta + 1, !cut_node);
+            }
+            if self.aborted {
+                break;
+            }
+            if score >= beta {
+                self.tt
+                    .store(pos.hash(), mv, score, depth + 1, Bound::Lower, ply);
+                found = Some(score);
+                break;
+            }
+        }
+        self.hash_stack.pop();
+        found
     }
 
     /// Network evaluation, corrected by what the search has learned.
@@ -628,7 +829,7 @@ impl Searcher<'_> {
             Move::NULL,
             &NO_KILLERS,
             self.history,
-            &[None; 2],
+            &Context::NONE,
         )
         .skip_losing_captures(!in_check);
         for mv in picker.by_ref() {

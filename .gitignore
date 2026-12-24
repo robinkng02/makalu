@@ -18,7 +18,7 @@
 *.pgn
 *.zst
 *.nnue
-!/crates/search/kingster.nnue
+!/crates/search/makalu.nnue
 /data/
 /nets/
 /logs/

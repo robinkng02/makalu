@@ -10,8 +10,9 @@
 //! captures that lose material, then under-promotions.
 
 use chess_core::moves::MAX_MOVES;
-use chess_core::{Move, MoveList, Piece, PieceType, Position, Square};
+use chess_core::{Bitboard, Color, Move, MoveList, Piece, PieceType, Position, Square, attacks};
 
+use crate::params;
 use crate::see::see_ge;
 
 const TT_MOVE: i32 = i32::MAX;
@@ -21,10 +22,17 @@ const NOISY_BASE: i32 = 1 << 20;
 const LOSING_PENALTY: i32 = 2 * NOISY_BASE;
 /// Killers sort below noisy moves and above any history score.
 const KILLER_BASE: i32 = 1 << 19;
-const UNDERPROMOTION: i32 = -NOISY_BASE;
+const UNDERPROMOTION: i32 = -NOISY_BASE - (1 << 11);
 
 /// Bound of the history scores; the gravity update never leaves it.
 const MAX_HISTORY: i32 = 16_384;
+
+/// Piece types a noisy move can take, plus none (promotion).
+const VICTIMS: usize = 6;
+/// Keeps noisy moves above `NOISY_BASE` whatever their history.
+const NOISY_OFFSET: i32 = 1 << 10;
+/// Noisy history score per point of ordering score (a pawn is 16).
+const NOISY_DIVISOR: i32 = 256;
 
 /// Number of (piece, destination) pairs.
 const PIECE_SQUARES: usize = 12 * 64;
@@ -33,8 +41,43 @@ const PIECE_SQUARES: usize = 12 * 64;
 /// offset of its (piece, destination) table. See [`continuation`].
 pub(crate) type Continuation = Option<usize>;
 
-/// The contexts of a node: the moves one and two plies before it.
-pub(crate) type Continuations = [Continuation; 2];
+/// What the history of quiet moves at a node depends on.
+#[derive(Clone, Copy)]
+pub(crate) struct Context {
+    /// The moves one and two plies before the node.
+    pub(crate) conts: [Continuation; 2],
+    /// Squares the opponent attacks.
+    pub(crate) threats: Bitboard,
+}
+
+impl Context {
+    pub(crate) const NONE: Context = Context {
+        conts: [None; 2],
+        threats: Bitboard::EMPTY,
+    };
+}
+
+/// Squares attacked by the opponent of the side to move.
+pub(crate) fn threats(pos: &Position) -> Bitboard {
+    let them = !pos.side_to_move();
+    let occupied = pos.occupied();
+    let queens = pos.pieces_of(them, PieceType::Queen);
+    let pawns = pos.pieces_of(them, PieceType::Pawn);
+    let mut attacked = match them {
+        Color::White => pawns.north_east() | pawns.north_west(),
+        Color::Black => pawns.south_east() | pawns.south_west(),
+    } | attacks::king(pos.king_square(them));
+    for sq in pos.pieces_of(them, PieceType::Knight) {
+        attacked |= attacks::knight(sq);
+    }
+    for sq in pos.pieces_of(them, PieceType::Bishop) | queens {
+        attacked |= attacks::bishop(sq, occupied);
+    }
+    for sq in pos.pieces_of(them, PieceType::Rook) | queens {
+        attacked |= attacks::rook(sq, occupied);
+    }
+    attacked
+}
 
 /// The context of a move of `piece` to `to`.
 pub(crate) fn continuation(piece: Piece, to: Square) -> usize {
@@ -47,28 +90,32 @@ fn piece_square(piece: Piece, to: Square) -> usize {
 
 /// History of quiet moves: how often a move caused a beta cutoff, weighted
 /// by depth and decayed by failures. Butterfly history indexes the move by
-/// (side, from, to); continuation history by (piece, to) of the move and of
+/// (side, from and to square attacked or not, from, to); continuation history by (piece, to) of the move and of
 /// the moves one and two plies earlier, so it learns replies and
 /// follow-ups.
 pub(crate) struct History {
-    butterfly: Box<[[[i16; 64]; 64]; 2]>,
+    butterfly: Box<[[[i16; 64]; 64]; 8]>,
     continuation: Box<[i16]>,
+    /// Captures and promotions by (piece, destination) and victim.
+    noisy: Box<[[i16; VICTIMS]; PIECE_SQUARES]>,
 }
 
 impl History {
     pub(crate) fn new() -> History {
         History {
-            butterfly: Box::new([[[0; 64]; 64]; 2]),
+            butterfly: Box::new([[[0; 64]; 64]; 8]),
             continuation: vec![0; PIECE_SQUARES * PIECE_SQUARES].into_boxed_slice(),
+            noisy: Box::new([[0; VICTIMS]; PIECE_SQUARES]),
         }
     }
 
     /// Ordering score of the quiet move `mv` in `pos`.
-    fn get(&self, pos: &Position, mv: Move, conts: &Continuations) -> i32 {
-        let side = pos.side_to_move().index();
-        let butterfly = i32::from(self.butterfly[side][mv.from().index()][mv.to().index()]);
+    pub(crate) fn get(&self, pos: &Position, mv: Move, context: &Context) -> i32 {
+        let table = butterfly_table(pos, mv, context.threats);
+        let butterfly = i32::from(self.butterfly[table][mv.from().index()][mv.to().index()]);
         let index = piece_square(moved_piece(pos, mv), mv.to());
-        conts
+        context
+            .conts
             .iter()
             .flatten()
             .map(|&c| i32::from(self.continuation[c + index]))
@@ -81,29 +128,58 @@ impl History {
     pub(crate) fn update(
         &mut self,
         pos: &Position,
-        conts: &Continuations,
+        context: &Context,
         best: Move,
         failed: &[Move],
         depth: i32,
     ) {
-        let bonus = (150 * depth).min(1_500);
-        self.apply(pos, conts, best, bonus);
+        let bonus = (params::history_bonus() * depth).min(params::history_max_bonus());
+        self.apply(pos, context, best, bonus);
         for &mv in failed {
-            self.apply(pos, conts, mv, -bonus);
+            self.apply(pos, context, mv, -bonus);
         }
     }
 
-    fn apply(&mut self, pos: &Position, conts: &Continuations, mv: Move, bonus: i32) {
-        let side = pos.side_to_move().index();
+    fn get_noisy(&self, pos: &Position, mv: Move) -> i32 {
+        let index = piece_square(moved_piece(pos, mv), mv.to());
+        i32::from(self.noisy[index][victim(pos, mv)])
+    }
+
+    /// Rewards `best` if it is noisy, and penalises the noisy moves
+    /// searched before the cutoff at `depth`.
+    pub(crate) fn update_noisy(&mut self, pos: &Position, best: Move, failed: &[Move], depth: i32) {
+        let bonus = (150 * depth).min(1_500);
+        let mut apply = |mv, bonus| {
+            let index = piece_square(moved_piece(pos, mv), mv.to());
+            gravity(&mut self.noisy[index][victim(pos, mv)], bonus);
+        };
+        if !is_quiet(best) {
+            apply(best, bonus);
+        }
+        for &mv in failed {
+            apply(mv, -bonus);
+        }
+    }
+
+    fn apply(&mut self, pos: &Position, context: &Context, mv: Move, bonus: i32) {
+        let table = butterfly_table(pos, mv, context.threats);
         gravity(
-            &mut self.butterfly[side][mv.from().index()][mv.to().index()],
+            &mut self.butterfly[table][mv.from().index()][mv.to().index()],
             bonus,
         );
         let index = piece_square(moved_piece(pos, mv), mv.to());
-        for &c in conts.iter().flatten() {
+        for &c in context.conts.iter().flatten() {
             gravity(&mut self.continuation[c + index], bonus);
         }
     }
+}
+
+/// Butterfly table of `mv`: by side and by whether it leaves an attacked
+/// square and enters one.
+fn butterfly_table(pos: &Position, mv: Move, threats: Bitboard) -> usize {
+    pos.side_to_move().index() * 4
+        + usize::from(threats.contains(mv.from())) * 2
+        + usize::from(threats.contains(mv.to()))
 }
 
 /// Gravity update: the closer an entry is to the bound, the smaller the
@@ -112,6 +188,16 @@ fn gravity(entry: &mut i16, bonus: i32) {
     let value = i32::from(*entry);
     let value = value + bonus - value * bonus.abs() / MAX_HISTORY;
     *entry = value as i16;
+}
+
+/// Victim index of a noisy move; the king's stands for none.
+fn victim(pos: &Position, mv: Move) -> usize {
+    if mv.is_en_passant() {
+        return PieceType::Pawn.index();
+    }
+    pos.piece_on(mv.to())
+        .map_or(PieceType::King, |p| p.piece_type())
+        .index()
 }
 
 /// The piece `mv` moves in `pos`.
@@ -159,20 +245,20 @@ impl<'a> MovePicker<'a> {
         tt_move: Move,
         killers: &Killers,
         history: &History,
-        conts: &Continuations,
+        context: &Context,
     ) -> MovePicker<'a> {
         let mut scores = [0; MAX_MOVES];
         for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
             *score = if mv == tt_move {
                 TT_MOVE
             } else if !is_quiet(mv) {
-                score_move(pos, mv)
+                score_move(pos, mv) + NOISY_OFFSET + history.get_noisy(pos, mv) / NOISY_DIVISOR
             } else if mv == killers[0] {
                 KILLER_BASE + 1
             } else if mv == killers[1] {
                 KILLER_BASE
             } else {
-                history.get(pos, mv, conts)
+                history.get(pos, mv, context)
             };
         }
         let end = moves.len();
@@ -277,7 +363,7 @@ mod tests {
     use chess_core::movegen::legal_moves;
 
     const NO_KILLERS: Killers = [Move::NULL; 2];
-    const NO_CONTS: Continuations = [None; 2];
+    const NO_CONTEXT: Context = Context::NONE;
 
     #[test]
     fn picker_yields_every_move_once_and_losing_captures_last() {
@@ -292,7 +378,7 @@ mod tests {
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
-            &NO_CONTS,
+            &NO_CONTEXT,
         )
         .collect();
         assert_eq!(picked.len(), moves.len());
@@ -316,7 +402,7 @@ mod tests {
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
-            &NO_CONTS,
+            &NO_CONTEXT,
         )
         .skip_losing_captures(true)
         .count();
@@ -338,7 +424,7 @@ mod tests {
                 Move::NULL,
                 &NO_KILLERS,
                 &History::new(),
-                &NO_CONTS,
+                &NO_CONTEXT,
             );
             let first = picker.next();
             if skip {
@@ -366,7 +452,7 @@ mod tests {
             tt_move,
             &NO_KILLERS,
             &History::new(),
-            &NO_CONTS,
+            &NO_CONTEXT,
         )
         .next();
         assert_eq!(first, Some(tt_move));
@@ -387,7 +473,7 @@ mod tests {
         let pos = Position::from_fen("4k3/8/8/3r4/8/8/8/3QK3 w - - 0 1").unwrap();
         let mv = |uci: &str| pos.parse_uci_move(uci, false).unwrap();
         let mut history = History::new();
-        history.update(&pos, &NO_CONTS, mv("d1a4"), &[], 10);
+        history.update(&pos, &NO_CONTEXT, mv("d1a4"), &[], 10);
         let killers = [mv("d1h5"), mv("e1f2")];
         let picked: Vec<Move> = MovePicker::new(
             &pos,
@@ -395,7 +481,7 @@ mod tests {
             Move::NULL,
             &killers,
             &history,
-            &NO_CONTS,
+            &NO_CONTEXT,
         )
         .collect();
         assert_eq!(
@@ -417,23 +503,41 @@ mod tests {
                 .unwrap();
         let knight = reply.parse_uci_move("g1f3", false).unwrap();
         let pawn = reply.piece_on(Square::E5).unwrap();
-        let conts = [Some(continuation(pawn, Square::E5)), None];
+        let context = Context {
+            conts: [Some(continuation(pawn, Square::E5)), None],
+            ..NO_CONTEXT
+        };
 
         let mut history = History::new();
         for _ in 0..1_000 {
-            history.update(&pos, &NO_CONTS, good, &[bad], 20);
-            history.update(&reply, &conts, knight, &[], 20);
+            history.update(&pos, &NO_CONTEXT, good, &[bad], 20);
+            history.update(&reply, &context, knight, &[], 20);
         }
-        let get = |p: &Position, mv, c: &Continuations| history.get(p, mv, c);
-        assert!((MAX_HISTORY - 1_500..=MAX_HISTORY).contains(&get(&pos, good, &NO_CONTS)));
-        assert!((-MAX_HISTORY..=-MAX_HISTORY + 1_500).contains(&get(&pos, bad, &NO_CONTS)));
+        let get = |p: &Position, mv, c: &Context| history.get(p, mv, c);
+        assert!((MAX_HISTORY - 1_500..=MAX_HISTORY).contains(&get(&pos, good, &NO_CONTEXT)));
+        assert!((-MAX_HISTORY..=-MAX_HISTORY + 1_500).contains(&get(&pos, bad, &NO_CONTEXT)));
         // The same move for the other side has no history.
         let black =
             Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
-        assert_eq!(get(&black, good, &NO_CONTS), 0);
+        assert_eq!(get(&black, good, &NO_CONTEXT), 0);
         // Butterfly plus continuation, each near the bound.
-        assert!(get(&reply, knight, &conts) > MAX_HISTORY * 3 / 2);
-        assert!(get(&reply, knight, &NO_CONTS) <= MAX_HISTORY);
+        assert!(get(&reply, knight, &context) > MAX_HISTORY * 3 / 2);
+        assert!(get(&reply, knight, &NO_CONTEXT) <= MAX_HISTORY);
+    }
+
+    #[test]
+    fn threats_match_attackers_of_every_square() {
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+        ] {
+            let pos = Position::from_fen(fen).unwrap();
+            let them = pos.color(!pos.side_to_move());
+            for sq in !Bitboard::EMPTY {
+                let attacked = (pos.attackers_to(sq, pos.occupied()) & them).any();
+                assert_eq!(threats(&pos).contains(sq), attacked, "{fen} {sq:?}");
+            }
+        }
     }
 
     #[test]

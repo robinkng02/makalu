@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Makalu</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#16243a"/><stop offset="1" stop-color="#3f6390"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#fffaf0"/><stop offset="1" stop-color="#dccdb0"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffd95e"/><stop offset="1" stop-color="#eda521"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="104" fill="url(#sky)"/>
+  <g stroke="#0e1828" stroke-width="10" stroke-linejoin="round" stroke-linecap="round">
+    <!-- the mountain: sunlit and shaded face of the pyramid -->
+    <path d="M252 70 L190 188 L166 236 L112 376 H292 L264 250 Z" fill="#7f93ad"/>
+    <path d="M252 70 L264 250 L292 376 H402 L348 246 L330 196 L300 128 Z" fill="#4a5f7d"/>
+    <!-- snow on both faces -->
+    <path d="M252 70 L190 188 L166 236 L148 284 L180 268 L202 314 L232 276 L270 330 L264 250 Z" fill="#fffaf0"/>
+    <path d="M252 70 L264 250 L270 330 L292 282 L316 312 L336 280 L364 292 L348 246 L330 196 L300 128 Z" fill="#c9d6e6"/>
+    <!-- crown around the summit; its lower corners lie on the mountain's edges -->
+    <g fill="url(#gold)">
+      <path d="M190 188 L181 104 L222 150 L262 120 L300 166 L356 129 L334 207 Q258 222 190 188 Z"/>
+      <path d="M188 165 Q258 199 340 186" fill="none" stroke-width="7"/>
+      <circle cx="180" cy="100" r="11"/>
+      <circle cx="263" cy="116" r="11"/>
+      <circle cx="358" cy="125" r="11"/>
+    </g>
+    <!-- base of the chess piece -->
+    <rect x="104" y="372" width="304" height="30" rx="15" fill="url(#ivory)"/>
+    <rect x="76" y="400" width="360" height="48" rx="17" fill="url(#ivory)"/>
+  </g>
+</svg>

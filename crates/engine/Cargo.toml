@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "kingster"
+name = "makalu"
 path = "src/main.rs"
+
+[features]
+# Offers the search parameters as UCI options, for automatic tuning.
+tune = ["search/tune"]
 
 [dependencies]
 chess-core = { path = "../chess-core" }

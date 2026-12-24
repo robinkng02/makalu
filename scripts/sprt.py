@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,10 +51,12 @@ def cargo_build(source: Path, target_dir: Path) -> Path:
         env=env,
         check=True,
     )
-    # Revisions before the rename build "engine"; the shared target
-    # directory may hold both binaries, so ask the manifest.
+    # The binary was renamed twice and the shared target directory may hold
+    # all of them, so ask the manifest. It has a [[bin]] section since the
+    # first rename.
     manifest = (source / "crates" / "engine" / "Cargo.toml").read_text()
-    binary = "kingster" if 'name = "kingster"' in manifest else "engine"
+    match = re.search(r'\[\[bin\]\]\s*name = "(.+?)"', manifest)
+    binary = match[1] if match else "engine"
     return target_dir / "release" / binary
 
 

@@ -1007,7 +1007,7 @@ impl Searcher<'_> {
             let hard = self.deadlines.hard?;
             // Equal limits mean a fixed time per move.
             let scaled = if soft < hard {
-                soft.mul_f64((1.5 - self.best_move_share) * 1.4).min(hard)
+                soft.mul_f64((1.5 - self.best_move_share) * 1.8).min(hard)
             } else {
                 soft
             };

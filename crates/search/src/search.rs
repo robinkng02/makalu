@@ -81,6 +81,15 @@ const PROBCUT_MIN_DEPTH: i32 = 5;
 const PROBCUT_MARGIN: Score = 180;
 const PROBCUT_REDUCTION: i32 = 4;
 
+/// Singular extensions apply from this depth on, if the table entry is at
+/// most this much shallower than the node.
+const SINGULAR_MIN_DEPTH: i32 = 7;
+const SINGULAR_TT_MARGIN: i32 = 3;
+/// Margin per ply of depth by which the other moves must be worse, and the
+/// further margin for a second ply of extension.
+const SINGULAR_MARGIN: Score = 2;
+const SINGULAR_DOUBLE_MARGIN: Score = 20;
+
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
 fn lmp_threshold(depth: i32) -> usize {
@@ -235,6 +244,8 @@ fn iterate(
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
         evals: [NO_EVAL; MAX_PLY],
+        excluded: [Move::NULL; MAX_PLY],
+        root_depth: 0,
         reductions: Reductions::new(),
         evaluator: Evaluator::new(),
     };
@@ -267,6 +278,7 @@ fn iterate(
         // and makes alpha-beta cut off more.
         move_to_front(&mut root_moves, result.best_move);
         searcher.seldepth = 0;
+        searcher.root_depth = depth as usize;
         let score = searcher.aspiration(pos, &mut root_moves, depth as i32, result.score);
         // The first move is the previous best or the last to exceed a window,
         // so whatever an unfinished search preferred to it is at least as
@@ -333,6 +345,11 @@ struct Searcher<'a> {
     /// Static evaluation at each ply of the current path; `NO_EVAL` in
     /// check and at the root.
     evals: [Score; MAX_PLY],
+    /// Move left out of the search at each ply; `Move::NULL` outside of
+    /// singularity tests.
+    excluded: [Move; MAX_PLY],
+    /// Depth of the current iteration.
+    root_depth: usize,
     reductions: Reductions,
     evaluator: Evaluator,
 }
@@ -497,12 +514,16 @@ impl Searcher<'_> {
         let mut tt_move = Move::NULL;
         let probcut_beta = beta + PROBCUT_MARGIN;
         let mut probcut_hopeless = false;
-        if let Some(entry) = self.tt.probe(pos.hash(), ply) {
+        let excluded = self.excluded[ply];
+        let tt_entry = self.tt.probe(pos.hash(), ply);
+        if let Some(entry) = tt_entry {
             tt_move = entry.mv;
             probcut_hopeless = entry.depth >= depth - PROBCUT_REDUCTION
                 && entry.bound != Bound::Lower
                 && entry.score < probcut_beta;
-            let cutoff = entry.depth >= depth
+            // The entry describes the node with all of its moves.
+            let cutoff = excluded.is_null()
+                && entry.depth >= depth
                 && match entry.bound {
                     Bound::Exact => true,
                     Bound::Lower => entry.score >= beta,
@@ -537,6 +558,7 @@ impl Searcher<'_> {
         // above beta is not going to drop below it.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
             && static_eval - params::rfp_margin() * depth >= beta
@@ -548,6 +570,7 @@ impl Searcher<'_> {
         // quiescence search tells whether one does.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth <= RAZOR_MAX_DEPTH
             && alpha.abs() < MATE_BOUND
             && static_eval + RAZOR_BASE + RAZOR_MARGIN * depth * depth <= alpha
@@ -563,6 +586,7 @@ impl Searcher<'_> {
         // zugzwang, which mostly arises with only pawns left.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth >= NULL_MOVE_MIN_DEPTH
             && !self.played[ply - 1].is_null()
             && has_non_pawn_material(pos)
@@ -596,6 +620,7 @@ impl Searcher<'_> {
         // search would almost certainly beat beta in the full one.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth >= PROBCUT_MIN_DEPTH
             && beta.abs() < MATE_BOUND
             && !probcut_hopeless
@@ -606,6 +631,47 @@ impl Searcher<'_> {
             }
             if let Some(score) = score {
                 return score;
+            }
+        }
+
+        // Singular extension: if a shallower search shows every other move to
+        // be clearly worse than the stored best move, the node hangs on that
+        // one move, which is worth a deeper look.
+        let mut extension = 0;
+        if let Some(entry) = tt_entry
+            && !in_check
+            && depth >= SINGULAR_MIN_DEPTH
+            && excluded.is_null()
+            && !tt_move.is_null()
+            && entry.bound != Bound::Upper
+            && entry.depth >= depth - SINGULAR_TT_MARGIN
+            && entry.score.abs() < MATE_BOUND
+            && ply < 2 * self.root_depth
+        {
+            let threshold = entry.score - SINGULAR_MARGIN * depth;
+            self.excluded[ply] = tt_move;
+            let score = self.negamax(
+                pos,
+                (depth - 1) / 2,
+                ply,
+                threshold - 1,
+                threshold,
+                cut_node,
+            );
+            self.excluded[ply] = Move::NULL;
+            if self.aborted {
+                return 0;
+            }
+            self.pv.clear(ply);
+            if score < threshold {
+                let clear = !pv_node && score < threshold - SINGULAR_DOUBLE_MARGIN;
+                extension = 1 + i32::from(clear);
+            } else if !pv_node && threshold >= beta {
+                // Several moves beat beta: the node will fail high anyway.
+                return threshold;
+            } else if entry.score >= beta || cut_node {
+                // Not the only good move, so it needs no full depth.
+                extension = -1;
             }
         }
 
@@ -646,6 +712,9 @@ impl Searcher<'_> {
         );
         let mut picked = 0;
         while let Some(mv) = picker.next() {
+            if mv == excluded {
+                continue;
+            }
             let i = picked;
             picked += 1;
             // Late move pruning: near the horizon, give up once enough quiet
@@ -719,7 +788,8 @@ impl Searcher<'_> {
                 0
             };
             let late = (i > 0).then_some(reduction);
-            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late, cut_node);
+            let new_depth = depth - 1 + if mv == tt_move { extension } else { 0 };
+            let score = self.search_child(&child, new_depth, ply + 1, alpha, beta, late, cut_node);
             if self.aborted {
                 break;
             }
@@ -746,7 +816,7 @@ impl Searcher<'_> {
             }
         }
         self.hash_stack.pop();
-        if !self.aborted {
+        if !self.aborted && excluded.is_null() {
             let bound = if best >= beta {
                 Bound::Lower
             } else if best > original_alpha {

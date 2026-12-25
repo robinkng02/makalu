@@ -35,7 +35,7 @@ const NOISY_OFFSET: i32 = 1 << 10;
 const NOISY_DIVISOR: i32 = 256;
 
 /// Number of (piece, destination) pairs.
-const PIECE_SQUARES: usize = 12 * 64;
+pub(crate) const PIECE_SQUARES: usize = 12 * 64;
 
 /// A continuation context: an earlier move of the current path, as the
 /// offset of its (piece, destination) table. See [`continuation`].

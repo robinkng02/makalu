@@ -14,8 +14,8 @@ use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
-    Context, Continuation, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
-    push_killer, score_move, threats,
+    Context, Continuation, History, Killers, MovePicker, PIECE_SQUARES, continuation, is_quiet,
+    moved_piece, push_killer, score_move, threats,
 };
 use crate::params;
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
@@ -840,7 +840,8 @@ impl Searcher<'_> {
                 && best.abs() < MATE_BOUND
                 && (best_move.is_null() || is_quiet(best_move))
             {
-                self.correction.update(pos, best - static_eval, depth);
+                self.correction
+                    .update(pos, self.last_moves(ply), best - static_eval, depth);
             }
         }
         best
@@ -901,7 +902,15 @@ impl Searcher<'_> {
     /// Network evaluation, corrected by what the search has learned.
     fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
         let eval = self.evaluator.evaluate(pos, ply);
-        self.correction.apply(pos, eval)
+        self.correction.apply(pos, self.last_moves(ply), eval)
+    }
+
+    /// Index of the two moves before `ply`, if both are known.
+    fn last_moves(&self, ply: usize) -> Option<usize> {
+        let last = self.played_conts[ply.checked_sub(1)?]?;
+        let before = self.played_conts[ply.checked_sub(2)?]?;
+        // A continuation is the offset of a table by (piece, destination).
+        Some(before + last / PIECE_SQUARES)
     }
 
     /// Resolves captures until the position is quiet, so the static
@@ -947,6 +956,7 @@ impl Searcher<'_> {
         )
         .skip_losing_captures(!in_check);
         for mv in picker.by_ref() {
+            self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);

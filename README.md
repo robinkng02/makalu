@@ -4,6 +4,29 @@
 
 Makalu is a UCI chess engine (standard chess and Chess960), written in Rust. Up to version 0.4.0 it was called Kingster.
 
+Its evaluation is a neural network trained only on games Makalu played against itself. In our own matches against rated engines (one thread) it reaches about 3590 Elo on the CCRL scale; it has no official rating yet.
+
+## Installation
+
+Download the file for your system from the [releases](../../releases):
+
+| System | File |
+|---|---|
+| Windows | `makalu-VERSION-windows-x86-64-v3.exe` |
+| Linux | `makalu-VERSION-linux-x86-64-v3` |
+| macOS (Apple silicon) | `makalu-VERSION-macos-apple-silicon` |
+
+The Windows and Linux versions need a processor with AVX2 (Intel since 2013, AMD since 2015); for older ones, build Makalu yourself with `cargo build --release`.
+
+Makalu has no window of its own: add the file as a UCI engine in a chess program such as En Croissant, Cute Chess or Arena. On Linux and macOS, make it executable first with `chmod +x FILE`. macOS blocks programs without a paid signature; `xattr -d com.apple.quarantine FILE` allows this one.
+
+| UCI option | Meaning |
+|---|---|
+| `Hash` | Memory for the transposition table in MB |
+| `Threads` | Number of search threads |
+| `Move Overhead` | Time in ms kept back per move for delays of the GUI or network |
+| `UCI_Chess960` | Chess960 castling |
+
 ## Layout
 
 | Crate | Purpose |
@@ -35,7 +58,7 @@ cargo build --release
 ./target/release/makalu                            # UCI mode
 ```
 
-UCI options: `Hash`, `Threads`, `Move Overhead`, `UCI_Chess960`. Extras: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
+Extra commands in UCI mode: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
 
 ## Training a network
 
@@ -67,3 +90,8 @@ Every change that affects playing strength is merged only after passing an SPRT 
 - `main`: stable state, updated by merging `dev` at milestones.
 - `dev`: integration branch; day-to-day work happens here (short-lived feature branches when useful).
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `refactor:`, `test:`, `docs:`, `chore:`).
+- A tag `vX.Y.Z` makes GitHub build the binaries for all systems and put them into a draft release.
+
+## License
+
+Makalu, including its network, is licensed under the [GNU General Public License, version 3](LICENSE).

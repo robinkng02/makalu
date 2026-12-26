@@ -1,0 +1,46 @@
+name: Release
+
+# A version tag builds the engine for every platform and collects the
+# binaries in a draft release, which is then checked and published by hand.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, cpu: x86-64-v3, name: windows-x86-64-v3.exe }
+          - { os: ubuntu-22.04, cpu: x86-64-v3, name: linux-x86-64-v3 }
+          - { os: macos-latest, cpu: apple-m1, name: macos-apple-silicon }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
+      - run: scripts/build-release.sh ${{ matrix.cpu }} "makalu-${GITHUB_REF_NAME#v}-${{ matrix.name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: makalu-*
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" makalu-* --draft --title "Makalu ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

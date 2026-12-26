@@ -5,6 +5,7 @@ members = ["crates/chess-core", "crates/search", "crates/datagen", "crates/engin
 [workspace.package]
 version = "0.6.0-dev"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

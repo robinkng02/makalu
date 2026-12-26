@@ -31,6 +31,7 @@ cargo build --release
 ./target/release/makalu bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
 ./target/release/makalu perftbench                 # move generation benchmark, fails on wrong counts
 ./target/release/makalu datagen <file> <positions> [threads] [seed]   # self-play training data
+./target/release/makalu rescore <in> <out> <nodes> <threads>          # re-evaluate training data
 ./target/release/makalu                            # UCI mode
 ```
 

@@ -3,6 +3,7 @@
 //! All data comes from this engine's own search and evaluation.
 
 pub mod record;
+mod rescore;
 mod rng;
 mod selfplay;
 
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use search::TranspositionTable;
 
+pub use rescore::rescore;
 use rng::Rng;
 use selfplay::play_game;
 

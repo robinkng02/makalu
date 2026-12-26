@@ -4,14 +4,15 @@
 //! - `bench [depth]`: fixed-depth search benchmark (node-count fingerprint + nps)
 //! - `perftbench`: move generation benchmark, non-zero exit on wrong counts
 //! - `datagen <file> <positions> [threads] [seed]`: self-play training data
+//! - `rescore <in> <out> <nodes> <threads>`: training data with new scores
 
 mod bench;
 mod uci;
 
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: makalu [bench [depth] | perftbench | datagen <file> <positions> [threads] [seed]]";
+const USAGE: &str = "usage: makalu [bench [depth] | perftbench \
+    | datagen <file> <positions> [threads] [seed] | rescore <in> <out> <nodes> <threads>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,6 +51,21 @@ fn main() -> ExitCode {
             }
         }
         ["datagen", path, numbers @ ..] => generate(path, numbers),
+        ["rescore", input, output, nodes, threads] => match (nodes.parse(), threads.parse()) {
+            (Ok(nodes), Ok(threads @ 1..=1024)) => {
+                match datagen::rescore(input.as_ref(), output.as_ref(), nodes, threads) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("{input} -> {output}: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            _ => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

@@ -112,7 +112,7 @@ fn play_from(
 
 /// The network is a static evaluation; positions in the middle of a tactical
 /// sequence are resolved by the quiescence search and would only add noise.
-fn is_quiet(pos: &Position, best: Move) -> bool {
+pub fn is_quiet(pos: &Position, best: Move) -> bool {
     !pos.in_check() && !best.is_capture() && !best.is_promotion()
 }
 

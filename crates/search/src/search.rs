@@ -45,6 +45,10 @@ pub struct SearchResult {
     pub nodes: u64,
 }
 
+/// Stack size for threads that call [`search`]. A deep line nests well over a
+/// hundred calls, each with its move list, so the usual 2 MB are too close.
+pub const STACK_SIZE: usize = 16 << 20;
+
 const NO_KILLERS: Killers = [Move::NULL; 2];
 
 /// Marks a ply without static evaluation.
@@ -197,10 +201,13 @@ pub fn search(
     let mut result = thread::scope(|scope| {
         for memory in helpers {
             let (nodes, stop) = (&helper_nodes, &helpers_stop);
-            scope.spawn(move || {
-                let limits = SearchLimits::default();
-                iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
-            });
+            thread::Builder::new()
+                .stack_size(STACK_SIZE)
+                .spawn_scoped(scope, move || {
+                    let limits = SearchLimits::default();
+                    iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
+                })
+                .expect("the system can start a thread");
         }
         let nodes = &helper_nodes;
         let result = iterate(pos, history, limits, stop, tt, memory, nodes, false, report);

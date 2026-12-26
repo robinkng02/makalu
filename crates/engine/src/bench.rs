@@ -37,6 +37,15 @@ const SEARCH_POSITIONS: &[&str] = &[
 ];
 
 pub fn search(depth: u32) {
+    std::thread::Builder::new()
+        .stack_size(search::STACK_SIZE)
+        .spawn(move || run_search(depth))
+        .expect("the system can start a thread")
+        .join()
+        .expect("the benchmark does not panic");
+}
+
+fn run_search(depth: u32) {
     let limits = SearchLimits {
         depth: Some(depth),
         ..Default::default()

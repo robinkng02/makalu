@@ -292,6 +292,7 @@ impl<W: Write + Send + 'static> Uci<W> {
 
         let handle = thread::Builder::new()
             .name("search".into())
+            .stack_size(search::STACK_SIZE)
             .spawn(move || {
                 let mut memories = memories.lock().unwrap_or_else(PoisonError::into_inner);
                 memories.resize_with(threads, Memory::new);

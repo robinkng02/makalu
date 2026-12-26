@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use search::{Memory, SearchLimits, TranspositionTable, search};
+use search::{Memory, STACK_SIZE, SearchLimits, TranspositionTable, search};
 
 use crate::HASH_MB_PER_THREAD;
 use crate::record::{RECORD_SIZE, decode};
@@ -48,14 +48,18 @@ pub fn rescore(input: &Path, output: &Path, nodes: u64, threads: usize) -> io::R
         std::thread::scope(|scope| {
             for (tt, memory) in &mut workers {
                 let chunks = &chunks;
-                scope.spawn(move || {
+                let work = move || {
                     let next = || chunks.lock().expect("no worker panicked").next();
                     while let Some(chunk) = next() {
                         for record in chunk {
                             update(record, nodes, tt, memory);
                         }
                     }
-                });
+                };
+                std::thread::Builder::new()
+                    .stack_size(STACK_SIZE)
+                    .spawn_scoped(scope, work)
+                    .expect("the system can start a thread");
             }
         });
         writer.write_all(records.as_flattened())?;

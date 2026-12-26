@@ -29,10 +29,16 @@ const TACTICAL: usize = 27;
 /// order. An existing `output` is continued.
 pub fn rescore(input: &Path, output: &Path, nodes: u64, threads: usize) -> io::Result<()> {
     let mut reader = File::open(input)?;
-    let mut writer = OpenOptions::new().append(true).create(true).open(output)?;
+    // Not opened for appending: Windows refuses to shorten such a file.
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(output)?;
     // An interrupted run may have ended within a record.
     let mut done = writer.metadata()?.len() / RECORD_SIZE as u64;
     writer.set_len(done * RECORD_SIZE as u64)?;
+    writer.seek(SeekFrom::End(0))?;
     let total = reader.metadata()?.len() / RECORD_SIZE as u64;
     reader.seek(SeekFrom::Start(done * RECORD_SIZE as u64))?;
 

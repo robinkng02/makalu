@@ -1,10 +1,21 @@
+<div align="center">
+
+<img src="assets/makalu.png" alt="Makalu: a rook whose battlements are a mountain" width="180">
+
 # Makalu
 
-<img src="assets/makalu.png" alt="Makalu logo" width="160">
+A strong UCI chess engine written in Rust, with a neural network trained only on its own games.
 
-Makalu is a UCI chess engine (standard chess and Chess960), written in Rust. Up to version 0.4.0 it was called Kingster.
+[![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
-Its evaluation is a neural network trained only on games Makalu played against itself. In our own matches against rated engines (one thread) it reaches about 3590 Elo on the CCRL scale; it has no official rating yet.
+[Download](../../releases) · [Usage](#usage) · [How it works](#how-it-works) · [Development](#development)
+
+</div>
+
+Makalu is named after the pyramid-shaped mountain in the Himalayas, the fifth highest in the world. It plays standard chess and Chess960.
+
+**Strength:** about 3590 Elo on the CCRL scale. This is our own estimate from 400 games (10 s + 0.1 s per move, one thread) against versions of Stash and Weiss with known ratings; Makalu has no official rating yet.
 
 ## Installation
 
@@ -16,81 +27,86 @@ Download the file for your system from the [releases](../../releases):
 | Linux | `makalu-VERSION-linux-x86-64-v3` |
 | macOS (Apple silicon) | `makalu-VERSION-macos-apple-silicon` |
 
-The Windows and Linux versions need a processor with AVX2 (Intel since 2013, AMD since 2015); for older ones, build Makalu yourself with `cargo build --release`.
+The Windows and Linux files need a processor with AVX2 (most since 2013 from Intel and 2015 from AMD). For anything else, [build Makalu yourself](#building).
 
-Makalu has no window of its own: add the file as a UCI engine in a chess program such as En Croissant, Cute Chess or Arena. On Linux and macOS, make it executable first with `chmod +x FILE`. macOS blocks programs without a paid signature; `xattr -d com.apple.quarantine FILE` allows this one.
+On Linux and macOS, make the file executable with `chmod +x FILE`. macOS also blocks programs without a paid signature; `xattr -d com.apple.quarantine FILE` allows this one.
 
-| UCI option | Meaning |
-|---|---|
-| `Hash` | Memory for the transposition table in MB |
-| `Threads` | Number of search threads |
-| `Move Overhead` | Time in ms kept back per move for delays of the GUI or network |
-| `UCI_Chess960` | Chess960 castling |
+## Usage
 
-## Layout
+Makalu has no board of its own. Add the file as a UCI engine to a chess program such as [En Croissant](https://encroissant.org), [Cute Chess](https://github.com/cutechess/cutechess) or Arena.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `Hash` | 16 | Memory for the transposition table in MB; more helps in longer games |
+| `Threads` | 1 | Search threads, at most one per processor core |
+| `Move Overhead` | 10 | Time in ms kept back per move; raise it for online play |
+| `UCI_Chess960` | false | Chess960 castling |
+
+In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate the position) and `go perft <depth>`.
+
+## How it works
+
+- **Search:** alpha-beta with iterative deepening, a lock-free transposition table shared by all threads, and selective search: null-move pruning, late move reductions, singular extensions, ProbCut and others.
+- **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 384) × 2 → 8, embedded in the program.
+- **Training data:** only positions from games Makalu played against itself, scored by its own search. No games or evaluations of other engines are used.
+- **Testing:** a change that affects playing strength is kept only if it wins a statistical test (SPRT) over up to several thousand games. The results are in the commit messages.
+
+## Building
+
+You need a current stable [Rust](https://rustup.rs) toolchain.
+
+```sh
+cargo build --release                       # target/release/makalu
+```
+
+For the fastest program, tuned to your processor and optimised with a profile of its own search:
+
+```sh
+rustup component add llvm-tools
+./scripts/build-release.sh native makalu    # writes ./makalu
+```
+
+## Development
 
 | Crate | Purpose |
 |---|---|
-| `crates/chess-core` | Rules: types, bitboards, attack tables, position, legal move generation, FEN, perft |
-| `crates/search` | Search, neural network evaluation (`makalu.nnue`), time management (no I/O) |
-| `crates/datagen` | Self-play training data for the evaluation network |
-| `crates/engine` | Binary `makalu`: UCI protocol (search on its own thread), benchmark |
-
-`chess-core/build.rs` generates the magic-bitboard and square-relation tables at build time, so there is no runtime initialisation and no global mutable state.
-
-Key design decisions:
-- **Legal move generation** (pins, check masks, explicit en-passant check), split into noisy and quiet moves for staged generation in search.
-- **Copy-make**: `Position` is a ~160-byte `Copy` value; there is no unmake to get out of sync.
-- **Castling as "king takes own rook"**: one code path for standard chess and Chess960.
-- Debug builds verify all invariants (bitboards, mailbox, incremental Zobrist hash, checkers) after every move.
-
-## Commands
+| `crates/chess-core` | Rules: position, legal move generation, FEN, perft |
+| `crates/search` | Search, evaluation (`makalu.nnue`) and time management |
+| `crates/datagen` | Training data from self-play |
+| `crates/engine` | The program `makalu`: UCI protocol and benchmarks |
 
 ```sh
-cargo test                                         # unit tests + shallow perft (debug, invariants on)
-cargo test --release -p chess-core -- --ignored    # full perft suite
-cargo build --release
-./scripts/build-release.sh native makalu            # fastest build: tuned to this CPU and profile-guided
-./target/release/makalu bench [depth]              # search benchmark: "<nodes> nodes <nps> nps"
-./target/release/makalu perftbench                 # move generation benchmark, fails on wrong counts
-./target/release/makalu datagen <file> <positions> [threads] [seed]   # self-play training data
-./target/release/makalu rescore <in> <out> <nodes> <threads>          # re-evaluate training data
-./target/release/makalu                            # UCI mode
+cargo test                                         # unit tests, with all internal checks on
+cargo test --release -p chess-core -- --ignored    # full move generation suite
+./target/release/makalu bench                      # speed and node count
 ```
 
-Extra commands in UCI mode: `go perft <depth>` (divide output), `d` (print the board), `eval` (static evaluation).
+The node count of `bench` is a fingerprint of the search: it changes only when Makalu plays differently, so such commits state it as `Bench: <nodes>`.
 
-## Training a network
+### Testing a change
+
+```sh
+./scripts/setup-tools.sh            # once: match runner and opening book
+./scripts/sprt.py dev               # working tree against dev
+./scripts/sprt.py main dev --elo0 -5 --elo1 0   # is dev no weaker than main?
+```
+
+`scripts/spsa.py` tunes the search parameters by self-play (build with `--features tune`).
+
+### Training a network
 
 ```sh
 python3 -m venv tools/venv && tools/venv/bin/pip install -r training/requirements.txt
-./target/release/makalu datagen data/NAME.bin 20000000 12 1    # positions, threads, seed
-tools/venv/bin/python training/train.py nets/NAME data/NAME.bin  # writes nets/NAME.nnue
+mkdir -p data nets
+./target/release/makalu datagen data/NAME.bin 20000000 12 1       # positions, threads, seed
+tools/venv/bin/python training/train.py nets/NAME data/NAME.bin   # writes nets/NAME.nnue
 ```
 
-To use a network, copy it to `crates/search/makalu.nnue` and rebuild; it is embedded in the binary.
+Copy the network to `crates/search/makalu.nnue` and rebuild to use it. `makalu rescore <in> <out> <nodes> <threads>` scores existing positions again with a stronger version.
 
-All training data comes from Makalu's own self-play.
+### Contributing
 
-## Testing changes (SPRT)
-
-```sh
-./scripts/setup-tools.sh            # once: builds fastchess, downloads the opening book into tools/
-./scripts/sprt.py dev               # working tree vs. dev, gainer bounds [0, 5]
-./scripts/sprt.py main dev --elo0 -5 --elo1 0   # non-regression test between two revisions
-
-cargo build --release -p engine --features tune
-./scripts/spsa.py target/release/makalu spsa.json   # tunes the search parameters by self-play
-```
-
-Every change that affects playing strength is merged only after passing an SPRT test. The bench node count is a fingerprint of the search: it changes only when search behaviour changes, so commits that modify the search state it in the message (`Bench: <nodes>`).
-
-## Git workflow
-
-- `main`: stable state, updated by merging `dev` at milestones.
-- `dev`: integration branch; day-to-day work happens here (short-lived feature branches when useful).
-- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `refactor:`, `test:`, `docs:`, `chore:`).
-- A tag `vX.Y.Z` makes GitHub build the binaries for all systems and put them into a draft release.
+Bug reports and pull requests are welcome. Please branch from `dev` and use [Conventional Commits](https://www.conventionalcommits.org/); `main` holds the released versions.
 
 ## License
 

@@ -37,6 +37,15 @@ const SEARCH_POSITIONS: &[&str] = &[
 ];
 
 pub fn search(depth: u32) {
+    std::thread::Builder::new()
+        .stack_size(search::STACK_SIZE)
+        .spawn(move || run_search(depth))
+        .expect("the system can start a thread")
+        .join()
+        .expect("the benchmark does not panic");
+}
+
+fn run_search(depth: u32) {
     let limits = SearchLimits {
         depth: Some(depth),
         ..Default::default()
@@ -51,7 +60,7 @@ pub fn search(depth: u32) {
         // Fresh tables per position keep the node count deterministic.
         tt.clear();
         memory.clear();
-        nodes += search::search(&pos, &[], &limits, &stop, &tt, &mut memory, |_| {}).nodes;
+        nodes += search::search(&pos, &[], &limits, &stop, &tt, &mut memory, &mut [], |_| {}).nodes;
     }
     let secs = start.elapsed().as_secs_f64();
     println!(

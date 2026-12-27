@@ -3,7 +3,8 @@
 //! Every enhancement is added separately and must prove its value in an
 //! SPRT test.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use chess_core::movegen::{generate_all, generate_noisy};
@@ -13,8 +14,8 @@ use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
-    Context, Continuation, History, Killers, MovePicker, continuation, is_quiet, moved_piece,
-    push_killer, score_move, threats,
+    Context, Continuation, History, Killers, MovePicker, PIECE_SQUARES, continuation, is_quiet,
+    moved_piece, push_killer, score_move, threats,
 };
 use crate::params;
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
@@ -43,6 +44,10 @@ pub struct SearchResult {
     pub depth: u32,
     pub nodes: u64,
 }
+
+/// Stack size for threads that call [`search`]. A deep line nests well over a
+/// hundred calls, each with its move list, so the usual 2 MB are too close.
+pub const STACK_SIZE: usize = 16 << 20;
 
 const NO_KILLERS: Killers = [Move::NULL; 2];
 
@@ -79,6 +84,15 @@ const SEE_MAX_DEPTH: i32 = 6;
 const PROBCUT_MIN_DEPTH: i32 = 5;
 const PROBCUT_MARGIN: Score = 180;
 const PROBCUT_REDUCTION: i32 = 4;
+
+/// Singular extensions apply from this depth on, if the table entry is at
+/// most this much shallower than the node.
+const SINGULAR_MIN_DEPTH: i32 = 7;
+const SINGULAR_TT_MARGIN: i32 = 3;
+/// Margin per ply of depth by which the other moves must be worse, and the
+/// further margin for a second ply of extension.
+const SINGULAR_MARGIN: Score = 2;
+const SINGULAR_DOUBLE_MARGIN: Score = 20;
 
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
@@ -165,6 +179,12 @@ const POLL_INTERVAL: u64 = 1024;
 /// result of the last completed iteration is returned. `tt` and `memory`
 /// persist across the searches of a game; table entries of earlier searches
 /// are aged, not cleared.
+///
+/// `memory` is the memory of this thread. Each of the `helpers` adds a
+/// thread that searches the same position on its own; they cooperate only
+/// through `tt`, where each finds the results of the others. The limits
+/// apply to this thread, which also decides on the move.
+#[allow(clippy::too_many_arguments)]
 pub fn search(
     pos: &Position,
     history: &[u64],
@@ -172,11 +192,49 @@ pub fn search(
     stop: &AtomicBool,
     tt: &TranspositionTable,
     memory: &mut Memory,
-    mut report: impl FnMut(&SearchInfo),
+    helpers: &mut [Memory],
+    report: impl FnMut(&SearchInfo),
 ) -> SearchResult {
     tt.new_search();
+    let helper_nodes = AtomicU64::new(0);
+    let helpers_stop = AtomicBool::new(false);
+    let mut result = thread::scope(|scope| {
+        for memory in helpers {
+            let (nodes, stop) = (&helper_nodes, &helpers_stop);
+            thread::Builder::new()
+                .stack_size(STACK_SIZE)
+                .spawn_scoped(scope, move || {
+                    let limits = SearchLimits::default();
+                    iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
+                })
+                .expect("the system can start a thread");
+        }
+        let nodes = &helper_nodes;
+        let result = iterate(pos, history, limits, stop, tt, memory, nodes, false, report);
+        helpers_stop.store(true, Ordering::Relaxed);
+        result
+    });
+    result.nodes += helper_nodes.load(Ordering::Relaxed);
+    result
+}
+
+/// Iterative deepening of one thread. A helper adds its nodes to
+/// `helper_nodes`, the main thread includes them in its reports.
+#[allow(clippy::too_many_arguments)]
+fn iterate(
+    pos: &Position,
+    history: &[u64],
+    limits: &SearchLimits,
+    stop: &AtomicBool,
+    tt: &TranspositionTable,
+    memory: &mut Memory,
+    helper_nodes: &AtomicU64,
+    is_helper: bool,
+    mut report: impl FnMut(&SearchInfo),
+) -> SearchResult {
     let mut searcher = Searcher {
         stop,
+        shared_nodes: is_helper.then_some(helper_nodes),
         tt,
         node_limit: limits.nodes.unwrap_or(u64::MAX),
         deadlines: limits.deadlines(pos.side_to_move()),
@@ -193,6 +251,8 @@ pub fn search(
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
         evals: [NO_EVAL; MAX_PLY],
+        excluded: [Move::NULL; MAX_PLY],
+        root_depth: 0,
         reductions: Reductions::new(),
         evaluator: Evaluator::new(),
     };
@@ -225,6 +285,7 @@ pub fn search(
         // and makes alpha-beta cut off more.
         move_to_front(&mut root_moves, result.best_move);
         searcher.seldepth = 0;
+        searcher.root_depth = depth as usize;
         let score = searcher.aspiration(pos, &mut root_moves, depth as i32, result.score);
         // The first move is the previous best or the last to exceed a window,
         // so whatever an unfinished search preferred to it is at least as
@@ -247,7 +308,7 @@ pub fn search(
             depth,
             seldepth: searcher.seldepth,
             score,
-            nodes: searcher.nodes,
+            nodes: searcher.nodes + helper_nodes.load(Ordering::Relaxed),
             elapsed: searcher.start.elapsed(),
             hashfull: tt.hashfull(),
             pv,
@@ -265,6 +326,8 @@ pub fn search(
 
 struct Searcher<'a> {
     stop: &'a AtomicBool,
+    /// Where a helper thread counts its nodes.
+    shared_nodes: Option<&'a AtomicU64>,
     tt: &'a TranspositionTable,
     node_limit: u64,
     deadlines: Deadlines,
@@ -289,6 +352,11 @@ struct Searcher<'a> {
     /// Static evaluation at each ply of the current path; `NO_EVAL` in
     /// check and at the root.
     evals: [Score; MAX_PLY],
+    /// Move left out of the search at each ply; `Move::NULL` outside of
+    /// singularity tests.
+    excluded: [Move; MAX_PLY],
+    /// Depth of the current iteration.
+    root_depth: usize,
     reductions: Reductions,
     evaluator: Evaluator,
 }
@@ -453,12 +521,16 @@ impl Searcher<'_> {
         let mut tt_move = Move::NULL;
         let probcut_beta = beta + PROBCUT_MARGIN;
         let mut probcut_hopeless = false;
-        if let Some(entry) = self.tt.probe(pos.hash(), ply) {
+        let excluded = self.excluded[ply];
+        let tt_entry = self.tt.probe(pos.hash(), ply);
+        if let Some(entry) = tt_entry {
             tt_move = entry.mv;
             probcut_hopeless = entry.depth >= depth - PROBCUT_REDUCTION
                 && entry.bound != Bound::Lower
                 && entry.score < probcut_beta;
-            let cutoff = entry.depth >= depth
+            // The entry describes the node with all of its moves.
+            let cutoff = excluded.is_null()
+                && entry.depth >= depth
                 && match entry.bound {
                     Bound::Exact => true,
                     Bound::Lower => entry.score >= beta,
@@ -493,6 +565,7 @@ impl Searcher<'_> {
         // above beta is not going to drop below it.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
             && static_eval - params::rfp_margin() * depth >= beta
@@ -504,6 +577,7 @@ impl Searcher<'_> {
         // quiescence search tells whether one does.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth <= RAZOR_MAX_DEPTH
             && alpha.abs() < MATE_BOUND
             && static_eval + RAZOR_BASE + RAZOR_MARGIN * depth * depth <= alpha
@@ -519,6 +593,7 @@ impl Searcher<'_> {
         // zugzwang, which mostly arises with only pawns left.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth >= NULL_MOVE_MIN_DEPTH
             && !self.played[ply - 1].is_null()
             && has_non_pawn_material(pos)
@@ -552,6 +627,7 @@ impl Searcher<'_> {
         // search would almost certainly beat beta in the full one.
         if !pv_node
             && !in_check
+            && excluded.is_null()
             && depth >= PROBCUT_MIN_DEPTH
             && beta.abs() < MATE_BOUND
             && !probcut_hopeless
@@ -562,6 +638,47 @@ impl Searcher<'_> {
             }
             if let Some(score) = score {
                 return score;
+            }
+        }
+
+        // Singular extension: if a shallower search shows every other move to
+        // be clearly worse than the stored best move, the node hangs on that
+        // one move, which is worth a deeper look.
+        let mut extension = 0;
+        if let Some(entry) = tt_entry
+            && !in_check
+            && depth >= SINGULAR_MIN_DEPTH
+            && excluded.is_null()
+            && !tt_move.is_null()
+            && entry.bound != Bound::Upper
+            && entry.depth >= depth - SINGULAR_TT_MARGIN
+            && entry.score.abs() < MATE_BOUND
+            && ply < 2 * self.root_depth
+        {
+            let threshold = entry.score - SINGULAR_MARGIN * depth;
+            self.excluded[ply] = tt_move;
+            let score = self.negamax(
+                pos,
+                (depth - 1) / 2,
+                ply,
+                threshold - 1,
+                threshold,
+                cut_node,
+            );
+            self.excluded[ply] = Move::NULL;
+            if self.aborted {
+                return 0;
+            }
+            self.pv.clear(ply);
+            if score < threshold {
+                let clear = !pv_node && score < threshold - SINGULAR_DOUBLE_MARGIN;
+                extension = 1 + i32::from(clear);
+            } else if !pv_node && threshold >= beta {
+                // Several moves beat beta: the node will fail high anyway.
+                return threshold;
+            } else if entry.score >= beta || cut_node {
+                // Not the only good move, so it needs no full depth.
+                extension = -1;
             }
         }
 
@@ -602,6 +719,9 @@ impl Searcher<'_> {
         );
         let mut picked = 0;
         while let Some(mv) = picker.next() {
+            if mv == excluded {
+                continue;
+            }
             let i = picked;
             picked += 1;
             // Late move pruning: near the horizon, give up once enough quiet
@@ -675,7 +795,8 @@ impl Searcher<'_> {
                 0
             };
             let late = (i > 0).then_some(reduction);
-            let score = self.search_child(&child, depth - 1, ply + 1, alpha, beta, late, cut_node);
+            let new_depth = depth - 1 + if mv == tt_move { extension } else { 0 };
+            let score = self.search_child(&child, new_depth, ply + 1, alpha, beta, late, cut_node);
             if self.aborted {
                 break;
             }
@@ -702,7 +823,7 @@ impl Searcher<'_> {
             }
         }
         self.hash_stack.pop();
-        if !self.aborted {
+        if !self.aborted && excluded.is_null() {
             let bound = if best >= beta {
                 Bound::Lower
             } else if best > original_alpha {
@@ -726,7 +847,8 @@ impl Searcher<'_> {
                 && best.abs() < MATE_BOUND
                 && (best_move.is_null() || is_quiet(best_move))
             {
-                self.correction.update(pos, best - static_eval, depth);
+                self.correction
+                    .update(pos, self.last_moves(ply), best - static_eval, depth);
             }
         }
         best
@@ -787,7 +909,15 @@ impl Searcher<'_> {
     /// Network evaluation, corrected by what the search has learned.
     fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
         let eval = self.evaluator.evaluate(pos, ply);
-        self.correction.apply(pos, eval)
+        self.correction.apply(pos, self.last_moves(ply), eval)
+    }
+
+    /// Index of the two moves before `ply`, if both are known.
+    fn last_moves(&self, ply: usize) -> Option<usize> {
+        let last = self.played_conts[ply.checked_sub(1)?]?;
+        let before = self.played_conts[ply.checked_sub(2)?]?;
+        // A continuation is the offset of a table by (piece, destination).
+        Some(before + last / PIECE_SQUARES)
     }
 
     /// Resolves captures until the position is quiet, so the static
@@ -833,6 +963,7 @@ impl Searcher<'_> {
         )
         .skip_losing_captures(!in_check);
         for mv in picker.by_ref() {
+            self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
@@ -872,6 +1003,9 @@ impl Searcher<'_> {
         if self.nodes >= self.node_limit {
             self.aborted = true;
         } else if self.nodes.is_multiple_of(POLL_INTERVAL) {
+            if let Some(shared) = self.shared_nodes {
+                shared.fetch_add(POLL_INTERVAL, Ordering::Relaxed);
+            }
             let hard_expired = self
                 .deadlines
                 .hard
@@ -890,7 +1024,7 @@ impl Searcher<'_> {
             let hard = self.deadlines.hard?;
             // Equal limits mean a fixed time per move.
             let scaled = if soft < hard {
-                soft.mul_f64((1.5 - self.best_move_share) * 1.4).min(hard)
+                soft.mul_f64((1.5 - self.best_move_share) * 1.8).min(hard)
             } else {
                 soft
             };

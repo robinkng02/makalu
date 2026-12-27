@@ -3,6 +3,7 @@
 //! All data comes from this engine's own search and evaluation.
 
 pub mod record;
+mod rescore;
 mod rng;
 mod selfplay;
 
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use search::TranspositionTable;
 
+pub use rescore::rescore;
 use rng::Rng;
 use selfplay::play_game;
 
@@ -57,7 +59,14 @@ pub fn generate(path: &Path, config: &Config) -> io::Result<()> {
 
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..config.threads)
-            .map(|_| scope.spawn(|| worker(config, first_game, &next_game, &output, start)))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(search::STACK_SIZE)
+                    .spawn_scoped(scope, || {
+                        worker(config, first_game, &next_game, &output, start)
+                    })
+                    .expect("the system can start a thread")
+            })
             .collect();
         workers
             .into_iter()

@@ -72,7 +72,7 @@ fn play_from(
         if let Some(outcome) = game_over(&pos, &history) {
             break outcome;
         }
-        let result = search::search(&pos, &history, &limits, &stop, tt, memory, |_| {});
+        let result = search::search(&pos, &history, &limits, &stop, tt, memory, &mut [], |_| {});
         let (mv, score) = (result.best_move, result.score);
         if history.len() == opening_plies && score.abs() > MAX_OPENING_SCORE {
             return None;
@@ -112,7 +112,7 @@ fn play_from(
 
 /// The network is a static evaluation; positions in the middle of a tactical
 /// sequence are resolved by the quiescence search and would only add noise.
-fn is_quiet(pos: &Position, best: Move) -> bool {
+pub fn is_quiet(pos: &Position, best: Move) -> bool {
     !pos.in_check() && !best.is_capture() && !best.is_promotion()
 }
 

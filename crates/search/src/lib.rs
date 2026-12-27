@@ -12,5 +12,5 @@ mod see;
 pub mod tt;
 
 pub use limits::SearchLimits;
-pub use search::{Memory, SearchInfo, SearchResult, search};
+pub use search::{Memory, STACK_SIZE, SearchInfo, SearchResult, search};
 pub use tt::TranspositionTable;

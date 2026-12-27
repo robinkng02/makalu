@@ -20,6 +20,7 @@ const NAME: &str = concat!("Makalu ", env!("CARGO_PKG_VERSION"));
 const AUTHOR: &str = "Robin";
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
+const MAX_THREADS: usize = 512;
 
 struct SearchThread {
     stop: Arc<AtomicBool>,
@@ -34,7 +35,9 @@ pub struct Uci<W: Write + Send + 'static> {
     move_overhead: Duration,
     tt: Arc<TranspositionTable>,
     /// Only ever locked by the one search running at a time.
-    memory: Arc<Mutex<Memory>>,
+    /// One per search thread.
+    memories: Arc<Mutex<Vec<Memory>>>,
+    threads: usize,
     out: Arc<Mutex<W>>,
     search: Option<SearchThread>,
 }
@@ -61,7 +64,8 @@ impl<W: Write + Send + 'static> Uci<W> {
             chess960: false,
             move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS),
             tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
-            memory: Arc::default(),
+            memories: Arc::default(),
+            threads: 1,
             out: Arc::new(Mutex::new(out)),
             search: None,
         }
@@ -97,7 +101,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 self.stop_search();
                 self.position = Position::startpos();
                 self.tt.clear();
-                self.memory = Arc::default();
+                self.memories = Arc::default();
                 self.history.clear();
                 None
             }
@@ -155,6 +159,9 @@ impl<W: Write + Send + 'static> Uci<W> {
             "option name Hash type spin default {DEFAULT_HASH_MB} min 1 max {MAX_HASH_MB}"
         ))?;
         self.send(format_args!(
+            "option name Threads type spin default 1 min 1 max {MAX_THREADS}"
+        ))?;
+        self.send(format_args!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
         ))?;
         self.send(format_args!(
@@ -192,6 +199,12 @@ impl<W: Write + Send + 'static> Uci<W> {
                 .ok_or_else(|| format!("invalid value '{value}' for Hash"))?;
             // The search thread has been joined, so this is the only reference.
             self.tt = Arc::new(TranspositionTable::new(mb));
+        } else if name.eq_ignore_ascii_case("Threads") {
+            self.threads = value
+                .parse()
+                .ok()
+                .filter(|threads| (1..=MAX_THREADS).contains(threads))
+                .ok_or_else(|| format!("invalid value '{value}' for Threads"))?;
         } else if name.eq_ignore_ascii_case("Move Overhead") {
             let ms = value
                 .parse::<u64>()
@@ -274,19 +287,26 @@ impl<W: Write + Send + 'static> Uci<W> {
         let history = self.history.clone();
         let chess960 = self.chess960;
         let tt = Arc::clone(&self.tt);
-        let memory = Arc::clone(&self.memory);
+        let memories = Arc::clone(&self.memories);
+        let threads = self.threads;
 
         let handle = thread::Builder::new()
             .name("search".into())
+            .stack_size(search::STACK_SIZE)
             .spawn(move || {
-                let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut memories = memories.lock().unwrap_or_else(PoisonError::into_inner);
+                memories.resize_with(threads, Memory::new);
+                let (memory, helpers) = memories
+                    .split_first_mut()
+                    .expect("there is at least one thread");
                 let result = search::search(
                     &position,
                     &history,
                     &limits,
                     &thread_stop,
                     &tt,
-                    &mut memory,
+                    memory,
+                    helpers,
                     |info| {
                         let _ = send(&out, format_args!("{}", InfoLine { info, chess960 }));
                     },
@@ -511,6 +531,21 @@ mod tests {
             (l.moves_to_go, l.depth, l.infinite),
             (Some(5), Some(7), true)
         );
+    }
+
+    #[test]
+    fn several_threads_search_and_stop() {
+        let (mut uci, buffer) = engine();
+        uci.handle("setoption name Threads value 4").unwrap();
+        uci.handle("go infinite").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        uci.handle("stop").unwrap();
+        uci.handle("setoption name Threads value 2").unwrap();
+        uci.handle("go depth 5").unwrap();
+        uci.wait_for_search();
+        let out = buffer.text();
+        assert_eq!(out.matches("bestmove").count(), 2, "{out}");
+        assert!(!out.contains("error"), "{out}");
     }
 
     #[test]

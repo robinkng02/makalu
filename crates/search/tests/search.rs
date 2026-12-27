@@ -15,6 +15,7 @@ fn run(pos: &Position, history: &[u64], limits: &SearchLimits) -> SearchResult {
         &AtomicBool::new(false),
         &TranspositionTable::new(1),
         &mut Memory::new(),
+        &mut [],
         |_| {},
     )
 }
@@ -122,6 +123,7 @@ fn stop_flag_aborts_and_still_returns_a_legal_move() {
         &AtomicBool::new(true),
         &TranspositionTable::new(1),
         &mut Memory::new(),
+        &mut [],
         |_| {},
     );
     assert!(legal_moves(&pos).contains(&r.best_move));
@@ -143,6 +145,7 @@ fn reports_each_iteration_with_a_legal_pv() {
         &AtomicBool::new(false),
         &TranspositionTable::new(1),
         &mut Memory::new(),
+        &mut [],
         |info| {
             let mut pos = root;
             for &mv in info.pv {
@@ -158,4 +161,24 @@ fn reports_each_iteration_with_a_legal_pv() {
         },
     );
     assert_eq!(depths, [1, 2, 3, 4]);
+}
+
+#[test]
+fn helper_threads_find_the_same_mate_and_stop_with_the_search() {
+    let mut helpers = [Memory::new(), Memory::new(), Memory::new()];
+    let r = search(
+        &Position::from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1").unwrap(),
+        &[],
+        &SearchLimits {
+            depth: Some(8),
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        &TranspositionTable::new(1),
+        &mut Memory::new(),
+        &mut helpers,
+        |_| {},
+    );
+    assert_eq!(r.best_move.uci(false).to_string(), "a1a8");
+    assert_eq!(r.score, MATE - 1);
 }

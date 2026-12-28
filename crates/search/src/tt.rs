@@ -52,10 +52,13 @@ pub struct TranspositionTable {
 impl TranspositionTable {
     pub fn new(megabytes: usize) -> TranspositionTable {
         let count = (megabytes.clamp(1, MAX_HASH_MB) << 20) / size_of::<AtomicU64>();
-        TranspositionTable {
-            entries: (0..count).map(|_| AtomicU64::new(0)).collect(),
+        let table = TranspositionTable {
+            entries: allocate(count),
             age: AtomicU8::new(0),
-        }
+        };
+        // Touches the memory now instead of during the first search.
+        table.clear();
+        table
     }
 
     pub fn clear(&self) {
@@ -165,6 +168,31 @@ impl TranspositionTable {
             .count();
         (used * 1000 / sample.max(1)) as u32
     }
+}
+
+/// `count` empty entries, in huge pages where the system offers them on
+/// request: nearly every access hits another page, and with small ones the
+/// processor keeps looking up addresses.
+#[allow(unsafe_code)]
+fn allocate(count: usize) -> Box<[AtomicU64]> {
+    let entries = Box::<[AtomicU64]>::new_zeroed_slice(count);
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{c_int, c_void};
+        unsafe extern "C" {
+            fn madvise(address: *mut c_void, length: usize, advice: c_int) -> c_int;
+        }
+        const PAGE: usize = 4096;
+        const MADV_HUGEPAGE: c_int = 14;
+        let start = entries.as_ptr().cast::<u8>();
+        let skipped = start.align_offset(PAGE);
+        let length = size_of_val(&*entries).saturating_sub(skipped) / PAGE * PAGE;
+        // SAFETY: only whole pages inside the allocation, whose content the
+        // advice does not change. If the system refuses, small pages remain.
+        unsafe { madvise(start.add(skipped).cast_mut().cast(), length, MADV_HUGEPAGE) };
+    }
+    // SAFETY: all zeros is a valid `AtomicU64`.
+    unsafe { entries.assume_init() }
 }
 
 /// Mate scores are stored relative to the node, so a transposition at a

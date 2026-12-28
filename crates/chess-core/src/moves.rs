@@ -8,6 +8,7 @@
 //! single encoding covers standard chess and Chess960 alike.
 
 use std::fmt;
+use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
 
 use crate::types::{PieceType, Square};
@@ -173,26 +174,30 @@ impl fmt::Display for UciMove {
 /// Upper bound on legal moves in any reachable position is 218.
 pub const MAX_MOVES: usize = 256;
 
-/// Fixed-capacity, stack-allocated move list.
-#[derive(Clone)]
-pub struct MoveList {
-    moves: [Move; MAX_MOVES],
+pub type MoveList = List<Move, MAX_MOVES>;
+
+/// Fixed-capacity, stack-allocated list.
+///
+/// The unused rest stays uninitialised: search creates several lists per
+/// node, and clearing them would take a noticeable part of its time.
+pub struct List<T, const N: usize> {
+    items: [MaybeUninit<T>; N],
+    /// The first `len` items are initialised.
     len: usize,
 }
 
-impl MoveList {
+impl<T: Copy, const N: usize> List<T, N> {
     #[inline(always)]
-    pub const fn new() -> MoveList {
-        MoveList {
-            moves: [Move::NULL; MAX_MOVES],
+    pub const fn new() -> List<T, N> {
+        List {
+            items: [const { MaybeUninit::uninit() }; N],
             len: 0,
         }
     }
 
     #[inline(always)]
-    pub fn push(&mut self, mv: Move) {
-        debug_assert!(self.len < MAX_MOVES);
-        self.moves[self.len] = mv;
+    pub fn push(&mut self, item: T) {
+        self.items[self.len].write(item);
         self.len += 1;
     }
 
@@ -202,42 +207,61 @@ impl MoveList {
     }
 
     #[inline(always)]
-    pub fn as_slice(&self) -> &[Move] {
-        &self.moves[..self.len]
+    #[allow(unsafe_code)]
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: `push` has initialised the first `len` items.
+        unsafe { self.items[..self.len].assume_init_ref() }
     }
-}
-
-impl Default for MoveList {
-    fn default() -> MoveList {
-        MoveList::new()
-    }
-}
-
-impl Deref for MoveList {
-    type Target = [Move];
 
     #[inline(always)]
-    fn deref(&self) -> &[Move] {
+    #[allow(unsafe_code)]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `push` has initialised the first `len` items.
+        unsafe { self.items[..self.len].assume_init_mut() }
+    }
+}
+
+impl<T: Copy, const N: usize> Clone for List<T, N> {
+    fn clone(&self) -> List<T, N> {
+        let mut copy = List::new();
+        for &item in self.as_slice() {
+            copy.push(item);
+        }
+        copy
+    }
+}
+
+impl<T: Copy, const N: usize> Default for List<T, N> {
+    fn default() -> List<T, N> {
+        List::new()
+    }
+}
+
+impl<T: Copy, const N: usize> Deref for List<T, N> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl DerefMut for MoveList {
+impl<T: Copy, const N: usize> DerefMut for List<T, N> {
     #[inline(always)]
-    fn deref_mut(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.len]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
     }
 }
 
-impl fmt::Debug for MoveList {
+impl<T: Copy + fmt::Debug, const N: usize> fmt::Debug for List<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.as_slice()).finish()
     }
 }
 
-impl<'a> IntoIterator for &'a MoveList {
-    type Item = &'a Move;
-    type IntoIter = std::slice::Iter<'a, Move>;
+impl<'a, T: Copy, const N: usize> IntoIterator for &'a List<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.as_slice().iter()

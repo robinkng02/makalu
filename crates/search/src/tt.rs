@@ -78,6 +78,27 @@ impl TranspositionTable {
         &self.entries[index]
     }
 
+    /// Starts loading the entry of `hash`, which is rarely in a cache, while
+    /// other work goes on.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub fn prefetch(&self, hash: u64) {
+        let slot = std::ptr::from_ref(self.slot(hash));
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a hint that has no effect on memory, on a valid address.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(slot.cast());
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: as above.
+        unsafe {
+            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) slot, options(nostack, readonly, preserves_flags));
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = slot;
+    }
+
     /// Looks up `hash`; `ply` converts stored mate scores back to root distance.
     #[inline]
     pub fn probe(&self, hash: u64, ply: usize) -> Option<TtEntry> {

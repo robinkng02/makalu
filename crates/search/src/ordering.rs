@@ -9,7 +9,7 @@
 //! moves by history score (butterfly plus continuation history), then
 //! captures that lose material, then under-promotions.
 
-use chess_core::moves::MAX_MOVES;
+use chess_core::moves::{List, MAX_MOVES};
 use chess_core::{Bitboard, Color, Move, MoveList, Piece, PieceType, Position, Square, attacks};
 
 use crate::params;
@@ -230,7 +230,7 @@ const ORDER_VALUE: [i32; 6] = [1, 3, 3, 5, 9, 0];
 pub(crate) struct MovePicker<'a> {
     pos: &'a Position,
     moves: &'a mut MoveList,
-    scores: [i32; MAX_MOVES],
+    scores: List<i32, MAX_MOVES>,
     next: usize,
     /// End of the moves still to be handed out.
     end: usize,
@@ -247,9 +247,9 @@ impl<'a> MovePicker<'a> {
         history: &History,
         context: &Context,
     ) -> MovePicker<'a> {
-        let mut scores = [0; MAX_MOVES];
-        for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
-            *score = if mv == tt_move {
+        let mut scores = List::new();
+        for &mv in moves.iter() {
+            scores.push(if mv == tt_move {
                 TT_MOVE
             } else if !is_quiet(mv) {
                 score_move(pos, mv) + NOISY_OFFSET + history.get_noisy(pos, mv) / NOISY_DIVISOR
@@ -259,7 +259,7 @@ impl<'a> MovePicker<'a> {
                 KILLER_BASE
             } else {
                 history.get(pos, mv, context)
-            };
+            });
         }
         let end = moves.len();
         MovePicker {

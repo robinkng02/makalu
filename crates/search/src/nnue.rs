@@ -13,7 +13,8 @@
 
 use std::sync::LazyLock;
 
-use chess_core::{Bitboard, Color, PieceType, Position};
+use chess_core::moves::List;
+use chess_core::{Bitboard, Color, Piece, PieceType, Position, Square};
 
 use crate::score::{DRAW, MATE_BOUND, MAX_PLY, Score};
 
@@ -120,8 +121,8 @@ struct View {
 }
 
 impl View {
-    fn of(color: Color, pieces: &Pieces) -> View {
-        let king = pieces[color.index()][PieceType::King.index()].lsb();
+    fn of(color: Color, pos: &Position) -> View {
+        let king = pos.king_square(color);
         let ranks = if color == Color::White { 0 } else { 56 };
         let files = if king.file() >= 4 { 7 } else { 0 };
         View {
@@ -131,9 +132,10 @@ impl View {
     }
 
     /// Input index of a piece.
-    fn feature(self, (color, piece, square): Change) -> usize {
-        let plane = piece.index() + if color == self.color { 0 } else { 6 };
-        64 * plane + usize::from(square ^ self.flip)
+    fn feature(self, (piece, square): Change) -> usize {
+        let own = piece.color() == self.color;
+        let plane = piece.piece_type().index() + if own { 0 } else { 6 };
+        64 * plane + usize::from(square as u8 ^ self.flip)
     }
 }
 
@@ -145,63 +147,67 @@ struct Accumulator {
     pieces: Pieces,
 }
 
-type Pieces = [[Bitboard; 6]; 2];
+/// The pieces on the board, quick to compare: one bit board for each bit of
+/// the number of the piece on a square. Zero stands for an empty square, the
+/// last bit for black.
+#[derive(Clone, Copy)]
+struct Pieces([Bitboard; 4]);
 
-const NO_PIECES: Pieces = [[Bitboard::EMPTY; 6]; 2];
+impl Pieces {
+    const NONE: Pieces = Pieces([Bitboard::EMPTY; 4]);
 
-fn pieces_of(pos: &Position) -> Pieces {
-    Color::ALL.map(|color| PieceType::ALL.map(|piece| pos.pieces_of(color, piece)))
+    fn of(pos: &Position) -> Pieces {
+        let [pawns, knights, bishops, rooks, queens, kings] =
+            PieceType::ALL.map(|piece| pos.pieces(piece));
+        Pieces([
+            pawns | bishops | queens,
+            knights | bishops | kings,
+            rooks | queens | kings,
+            pos.color(Color::Black),
+        ])
+    }
+
+    fn at(&self, square: Square) -> Option<Piece> {
+        let bit = |i: usize| usize::from(self.0[i].contains(square));
+        let piece = (bit(0) | bit(1) << 1 | bit(2) << 2).checked_sub(1)?;
+        Some(Piece::new(Color::ALL[bit(3)], PieceType::ALL[piece]))
+    }
+
+    /// Squares on which the boards differ.
+    fn difference(&self, other: &Pieces) -> Bitboard {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| self.0[i] ^ other.0[i]);
+        a | b | c | d
+    }
 }
 
-fn difference(a: &Pieces, b: &Pieces) -> u32 {
-    a.as_flattened()
-        .iter()
-        .zip(b.as_flattened())
-        .map(|(&a, &b)| (a ^ b).count())
-        .sum()
-}
-
-/// Largest difference a single move makes, except for castling: a capture
-/// removes two pieces and adds one.
+/// Most squares a single move changes, except for castling: en passant
+/// empties two and fills one.
 const ONE_MOVE: u32 = 3;
 
-/// Changed pieces between two positions: (colour, type, square).
-type Change = (Color, PieceType, u8);
+/// A piece that was removed from or added to a square.
+type Change = (Piece, Square);
 
-/// Splits the difference into removed and added pieces. Both lists fit,
-/// since each position has at most 32 pieces.
+/// The difference between two positions, split into removed and added pieces.
 struct Changes {
-    lists: [[Change; 32]; 2],
-    lens: [usize; 2],
+    removed: List<Change, 32>,
+    added: List<Change, 32>,
 }
 
 impl Changes {
     fn between(old: &Pieces, new: &Pieces) -> Changes {
         let mut changes = Changes {
-            lists: [[(Color::White, PieceType::Pawn, 0); 32]; 2],
-            lens: [0; 2],
+            removed: List::new(),
+            added: List::new(),
         };
-        for color in Color::ALL {
-            for piece in PieceType::ALL {
-                let old = old[color.index()][piece.index()];
-                let new = new[color.index()][piece.index()];
-                for (list, squares) in [old & !new, new & !old].into_iter().enumerate() {
-                    for square in squares {
-                        changes.lists[list][changes.lens[list]] = (color, piece, square as u8);
-                        changes.lens[list] += 1;
-                    }
-                }
+        for square in old.difference(new) {
+            if let Some(piece) = old.at(square) {
+                changes.removed.push((piece, square));
+            }
+            if let Some(piece) = new.at(square) {
+                changes.added.push((piece, square));
             }
         }
         changes
-    }
-
-    fn removed(&self) -> &[Change] {
-        &self.lists[0][..self.lens[0]]
-    }
-
-    fn added(&self) -> &[Change] {
-        &self.lists[1][..self.lens[1]]
     }
 }
 
@@ -209,7 +215,7 @@ impl Changes {
 /// cases, a plain move and a capture, take a single pass over the layer.
 fn apply(net: &Network, view: View, base: &Half, changes: &Changes, target: &mut Half) {
     let weights = |&change: &Change| &net.feature_weights[view.feature(change)];
-    match (changes.removed(), changes.added()) {
+    match (changes.removed.as_slice(), changes.added.as_slice()) {
         ([from], [to]) => {
             let (from, to) = (weights(from), weights(to));
             for i in 0..HIDDEN {
@@ -257,7 +263,7 @@ impl Evaluator {
         let empty = Accumulator {
             halves: [net.feature_biases; 2],
             views: Color::ALL.map(|color| View { color, flip: 0 }),
-            pieces: NO_PIECES,
+            pieces: Pieces::NONE,
         };
         Evaluator {
             net,
@@ -270,23 +276,24 @@ impl Evaluator {
         if pos.is_insufficient_material() {
             return DRAW;
         }
-        let pieces = pieces_of(pos);
+        let pieces = Pieces::of(pos);
         // The parent is usually one move away. If it was not evaluated on
         // this path, a sibling or grandparent can be closer.
         let parent = ply.saturating_sub(1);
-        let base = if difference(&self.stack[parent].pieces, &pieces) <= ONE_MOVE {
+        let distance = |p: usize| self.stack[p].pieces.difference(&pieces).count();
+        let base = if distance(parent) <= ONE_MOVE {
             parent
         } else {
             (ply.saturating_sub(2)..=ply)
-                .min_by_key(|&p| difference(&self.stack[p].pieces, &pieces))
+                .min_by_key(|&p| distance(p))
                 .expect("range is not empty")
         };
         let changes = Changes::between(&self.stack[base].pieces, &pieces);
         for color in Color::ALL {
             let i = color.index();
-            let view = View::of(color, &pieces);
+            let view = View::of(color, pos);
             if view != self.stack[base].views[i] {
-                let all = Changes::between(&NO_PIECES, &pieces);
+                let all = Changes::between(&Pieces::NONE, &pieces);
                 let target = &mut self.stack[ply].halves[i];
                 apply(self.net, view, &self.net.feature_biases, &all, target);
             } else if base == ply {

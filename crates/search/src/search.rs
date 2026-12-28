@@ -768,6 +768,7 @@ impl Searcher<'_> {
             {
                 continue;
             }
+            self.tt.prefetch(pos.likely_hash_after(mv));
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);

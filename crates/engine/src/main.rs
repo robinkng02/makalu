@@ -3,7 +3,8 @@
 //! - no arguments: UCI on stdin/stdout
 //! - `bench [depth]`: fixed-depth search benchmark (node-count fingerprint + nps)
 //! - `perftbench`: move generation benchmark, non-zero exit on wrong counts
-//! - `datagen <file> <positions> [threads] [seed]`: self-play training data
+//! - `datagen <file> <positions> [threads] [seed] [fens]`: self-play training
+//!   data, from the positions in the file `fens` (one FEN per line) if given
 //! - `rescore <in> <out> <nodes> <threads>`: training data with new scores
 
 mod bench;
@@ -11,8 +12,10 @@ mod uci;
 
 use std::process::ExitCode;
 
+use chess_core::Position;
+
 const USAGE: &str = "usage: makalu [bench [depth] | perftbench \
-    | datagen <file> <positions> [threads] [seed] | rescore <in> <out> <nodes> <threads>]";
+    | datagen <file> <positions> [threads] [seed] [fens] | rescore <in> <out> <nodes> <threads>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,7 +53,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        ["datagen", path, numbers @ ..] => generate(path, numbers),
+        ["datagen", path, positions, threads, seed, fens] => match read_openings(fens) {
+            Ok(openings) => generate(path, &[positions, threads, seed], &openings),
+            Err(e) => {
+                eprintln!("{fens}: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        ["datagen", path, numbers @ ..] => generate(path, numbers, &[]),
         ["rescore", input, output, nodes, threads] => match (nodes.parse(), threads.parse()) {
             (Ok(nodes), Ok(threads @ 1..=1024)) => {
                 match datagen::rescore(input.as_ref(), output.as_ref(), nodes, threads) {
@@ -76,7 +86,20 @@ fn main() -> ExitCode {
 /// Nodes per move: enough for sensible play, cheap enough for many games.
 const DATAGEN_NODES: u64 = 5_000;
 
-fn generate(path: &str, numbers: &[&str]) -> ExitCode {
+fn read_openings(path: &str) -> Result<Vec<Position>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let openings: Vec<Position> = text
+        .lines()
+        .enumerate()
+        .map(|(i, fen)| Position::from_fen(fen).map_err(|e| format!("line {}: {e}", i + 1)))
+        .collect::<Result<_, _>>()?;
+    if openings.is_empty() {
+        return Err("no positions".into());
+    }
+    Ok(openings)
+}
+
+fn generate(path: &str, numbers: &[&str], openings: &[Position]) -> ExitCode {
     let numbers: Result<Vec<u64>, _> = numbers.iter().map(|n| n.parse()).collect();
     let (positions, threads, seed) = match numbers.as_deref() {
         Ok([positions]) => (*positions, 1, 1),
@@ -93,7 +116,7 @@ fn generate(path: &str, numbers: &[&str]) -> ExitCode {
         threads: threads.clamp(1, 1024) as usize,
         seed,
     };
-    match datagen::generate(path.as_ref(), &config) {
+    match datagen::generate(path.as_ref(), &config, openings) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{path}: {e}");

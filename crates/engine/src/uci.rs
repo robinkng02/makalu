@@ -20,10 +20,13 @@ const NAME: &str = concat!("Makalu ", env!("CARGO_PKG_VERSION"));
 const AUTHOR: &str = "Robin";
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
+const MAX_CONTEMPT: i32 = 100;
 const MAX_THREADS: usize = 512;
 
 struct SearchThread {
     stop: Arc<AtomicBool>,
+    /// Set while the opponent has not played the expected move yet.
+    pondering: Option<Arc<AtomicBool>>,
     handle: JoinHandle<()>,
 }
 
@@ -33,6 +36,7 @@ pub struct Uci<W: Write + Send + 'static> {
     history: Vec<u64>,
     chess960: bool,
     move_overhead: Duration,
+    contempt: i32,
     tt: Arc<TranspositionTable>,
     /// Only ever locked by the one search running at a time.
     /// One per search thread.
@@ -63,6 +67,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             history: Vec::new(),
             chess960: false,
             move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS),
+            contempt: 0,
             tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
             memories: Arc::default(),
             threads: 1,
@@ -125,6 +130,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 self.stop_search();
                 None
             }
+            "ponderhit" => self.ponder_hit().err(),
             "d" => {
                 self.send(format_args!("{}", self.position))?;
                 None
@@ -161,8 +167,12 @@ impl<W: Write + Send + 'static> Uci<W> {
         self.send(format_args!(
             "option name Threads type spin default 1 min 1 max {MAX_THREADS}"
         ))?;
+        self.send(format_args!("option name Ponder type check default false"))?;
         self.send(format_args!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
+        ))?;
+        self.send(format_args!(
+            "option name Contempt type spin default 0 min -{MAX_CONTEMPT} max {MAX_CONTEMPT}"
         ))?;
         self.send(format_args!(
             "option name UCI_Chess960 type check default false"
@@ -191,6 +201,11 @@ impl<W: Write + Send + 'static> Uci<W> {
                 "false" => false,
                 _ => return Err(format!("invalid value '{value}' for UCI_Chess960")),
             };
+        } else if name.eq_ignore_ascii_case("Ponder") {
+            // Only tells that the GUI may send `go ponder`.
+            if !matches!(value, "true" | "false") {
+                return Err(format!("invalid value '{value}' for Ponder"));
+            }
         } else if name.eq_ignore_ascii_case("Hash") {
             let mb = value
                 .parse::<usize>()
@@ -212,6 +227,12 @@ impl<W: Write + Send + 'static> Uci<W> {
                 .filter(|ms| *ms <= MAX_MOVE_OVERHEAD_MS)
                 .ok_or_else(|| format!("invalid value '{value}' for Move Overhead"))?;
             self.move_overhead = Duration::from_millis(ms);
+        } else if name.eq_ignore_ascii_case("Contempt") {
+            self.contempt = value
+                .parse()
+                .ok()
+                .filter(|cp: &i32| (-MAX_CONTEMPT..=MAX_CONTEMPT).contains(cp))
+                .ok_or_else(|| format!("invalid value '{value}' for Contempt"))?;
         } else if !set_parameter(name, value)? {
             return Err(format!("unknown option '{name}'"));
         }
@@ -258,12 +279,14 @@ impl<W: Write + Send + 'static> Uci<W> {
 
         let mut limits = SearchLimits {
             move_overhead: self.move_overhead,
+            contempt: self.contempt,
             ..Default::default()
         };
         let mut tokens = args.split_whitespace();
         while let Some(token) = tokens.next() {
             match token {
-                "infinite" | "ponder" => limits.infinite = true,
+                "infinite" => limits.infinite = true,
+                "ponder" => limits.pondering = Some(Arc::new(AtomicBool::new(true))),
                 "perft" => return value(token, tokens.next()).map(Go::Perft),
                 "wtime" => limits.time[0] = Some(millis(token, tokens.next())?),
                 "btime" => limits.time[1] = Some(millis(token, tokens.next())?),
@@ -282,6 +305,7 @@ impl<W: Write + Send + 'static> Uci<W> {
     fn start_search(&mut self, limits: SearchLimits) -> io::Result<()> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let pondering = limits.pondering.clone();
         let out = Arc::clone(&self.out);
         let position = self.position;
         let history = self.history.clone();
@@ -299,6 +323,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 let (memory, helpers) = memories
                     .split_first_mut()
                     .expect("there is at least one thread");
+                let mut last_info = String::new();
                 let result = search::search(
                     &position,
                     &history,
@@ -308,19 +333,49 @@ impl<W: Write + Send + 'static> Uci<W> {
                     memory,
                     helpers,
                     |info| {
-                        let _ = send(&out, format_args!("{}", InfoLine { info, chess960 }));
+                        last_info = InfoLine { info, chess960 }.to_string();
+                        let _ = send(&out, format_args!("{last_info}"));
                     },
                 );
-                // UCI: in infinite mode, `bestmove` may only be sent after `stop`.
-                while limits.infinite && !thread_stop.load(Ordering::Acquire) {
+                // UCI: in infinite mode, `bestmove` may only be sent after
+                // `stop`, and while pondering only after that or `ponderhit`.
+                let must_wait = || {
+                    let pondering = limits.pondering.as_ref();
+                    limits.infinite || pondering.is_some_and(|p| p.load(Ordering::Acquire))
+                };
+                while must_wait() && !thread_stop.load(Ordering::Acquire) {
                     thread::park();
                 }
-                let _ = send(
-                    &out,
-                    format_args!("bestmove {}", result.best_move.uci(chess960)),
-                );
+                // GUIs drop what they received before `ponderhit`.
+                if limits.pondering.is_some() && !last_info.is_empty() {
+                    let _ = send(&out, format_args!("{last_info}"));
+                }
+                let best_move = result.best_move.uci(chess960);
+                let _ = match result.reply {
+                    Some(reply) => send(
+                        &out,
+                        format_args!("bestmove {best_move} ponder {}", reply.uci(chess960)),
+                    ),
+                    None => send(&out, format_args!("bestmove {best_move}")),
+                };
             })?;
-        self.search = Some(SearchThread { stop, handle });
+        self.search = Some(SearchThread {
+            stop,
+            pondering,
+            handle,
+        });
+        Ok(())
+    }
+
+    /// The opponent played the expected move: the running search goes on
+    /// under its time limits.
+    fn ponder_hit(&self) -> Result<(), String> {
+        let search = self.search.as_ref();
+        let (search, pondering) = search
+            .and_then(|s| Some((s, s.pondering.as_ref()?)))
+            .ok_or("ponderhit without 'go ponder'")?;
+        pondering.store(false, Ordering::Release);
+        search.handle.thread().unpark();
         Ok(())
     }
 
@@ -509,6 +564,39 @@ mod tests {
         assert!(!buffer.text().contains("bestmove"));
         uci.handle("stop").unwrap();
         assert_eq!(buffer.text().matches("bestmove").count(), 1);
+    }
+
+    #[test]
+    fn pondering_ignores_the_clock_until_ponderhit() {
+        let (mut uci, buffer) = engine();
+        uci.handle("go ponder wtime 100 btime 100").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(!buffer.text().contains("bestmove"));
+        let start = Instant::now();
+        uci.handle("ponderhit").unwrap();
+        uci.wait_for_search();
+        // Its time was already used up.
+        assert!(start.elapsed() < Duration::from_millis(100));
+        let out = buffer.text();
+        let lines: Vec<_> = out.lines().rev().collect();
+        assert!(lines[0].starts_with("bestmove "), "{out}");
+        assert!(lines[0].contains(" ponder "), "{out}");
+        assert!(lines[1].starts_with("info depth "), "{out}");
+    }
+
+    #[test]
+    fn finished_ponder_search_waits_for_ponderhit_or_stop() {
+        for end in ["ponderhit", "stop"] {
+            let (mut uci, buffer) = engine();
+            uci.handle("go ponder depth 2").unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert!(!buffer.text().contains("bestmove"));
+            uci.handle(end).unwrap();
+            uci.wait_for_search();
+            assert_eq!(buffer.text().matches("bestmove").count(), 1);
+        }
+        let (_, out) = run(&["ponderhit", "go depth 1", "ponderhit"]);
+        assert_eq!(out.matches("error").count(), 2, "{out}");
     }
 
     #[test]

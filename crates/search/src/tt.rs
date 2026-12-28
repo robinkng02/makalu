@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use chess_core::Move;
 
+use crate::huge_pages;
 use crate::score::{MATE_BOUND, Score};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,10 +53,13 @@ pub struct TranspositionTable {
 impl TranspositionTable {
     pub fn new(megabytes: usize) -> TranspositionTable {
         let count = (megabytes.clamp(1, MAX_HASH_MB) << 20) / size_of::<AtomicU64>();
-        TranspositionTable {
-            entries: (0..count).map(|_| AtomicU64::new(0)).collect(),
+        let table = TranspositionTable {
+            entries: allocate(count),
             age: AtomicU8::new(0),
-        }
+        };
+        // Touches the memory now instead of during the first search.
+        table.clear();
+        table
     }
 
     pub fn clear(&self) {
@@ -76,6 +80,27 @@ impl TranspositionTable {
         // Multiply-shift maps the hash uniformly onto any table size.
         let index = ((u128::from(hash) * self.entries.len() as u128) >> 64) as usize;
         &self.entries[index]
+    }
+
+    /// Starts loading the entry of `hash`, which is rarely in a cache, while
+    /// other work goes on.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub fn prefetch(&self, hash: u64) {
+        let slot = std::ptr::from_ref(self.slot(hash));
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a hint that has no effect on memory, on a valid address.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(slot.cast());
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: as above.
+        unsafe {
+            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) slot, options(nostack, readonly, preserves_flags));
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = slot;
     }
 
     /// Looks up `hash`; `ply` converts stored mate scores back to root distance.
@@ -144,6 +169,15 @@ impl TranspositionTable {
             .count();
         (used * 1000 / sample.max(1)) as u32
     }
+}
+
+/// `count` empty entries. Nearly every access hits another page.
+#[allow(unsafe_code)]
+fn allocate(count: usize) -> Box<[AtomicU64]> {
+    let entries = Box::<[AtomicU64]>::new_zeroed_slice(count);
+    huge_pages::advise(&*entries);
+    // SAFETY: all zeros is a valid `AtomicU64`.
+    unsafe { entries.assume_init() }
 }
 
 /// Mate scores are stored relative to the node, so a transposition at a

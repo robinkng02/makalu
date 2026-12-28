@@ -239,6 +239,17 @@ impl Position {
         self.hash ^= KEYS.piece(piece, from) ^ KEYS.piece(piece, to);
     }
 
+    /// The hash after `mv`, exact unless the move castles, promotes or changes
+    /// castling or en-passant rights. Good enough to prefetch table entries.
+    #[inline(always)]
+    pub fn likely_hash_after(&self, mv: Move) -> u64 {
+        let (from, to) = (mv.from(), mv.to());
+        let key = |square: Square, at| {
+            self.board[square.index()].map_or(0, |piece| KEYS.piece(piece, at))
+        };
+        self.hash ^ KEYS.side ^ key(from, from) ^ key(from, to) ^ key(to, to)
+    }
+
     /// Applies a legal move (as produced by the move generator).
     ///
     /// Passing a move that is not legal in this position is a logic error; it

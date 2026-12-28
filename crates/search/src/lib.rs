@@ -2,6 +2,7 @@
 //! reported through a callback, so front ends decide on the output format.
 
 mod correction;
+mod huge_pages;
 pub mod limits;
 pub mod nnue;
 mod ordering;

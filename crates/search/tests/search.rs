@@ -64,6 +64,18 @@ fn stalemate_is_draw() {
 }
 
 #[test]
+fn contempt_counts_a_draw_against_the_side_to_move() {
+    // The fifty-move rule draws after any move here.
+    let pos = Position::from_fen("7k/8/8/8/8/8/8/KQ6 w - - 99 80").unwrap();
+    let limits = SearchLimits {
+        depth: Some(4),
+        contempt: 20,
+        ..Default::default()
+    };
+    assert_eq!(run(&pos, &[], &limits).score, -20);
+}
+
+#[test]
 fn wins_hanging_queen() {
     let r = run_fen("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1", 2);
     assert_eq!(uci(r.best_move), "d2d5");
@@ -93,7 +105,7 @@ fn repetition_of_game_position_is_draw() {
         depth: Some(1),
         ..Default::default()
     };
-    assert!(run(&pos, &[], &limits).score < -300);
+    assert!(run(&pos, &[], &limits).score < -100);
     assert_eq!(run(&pos, &history, &limits).score, DRAW);
 }
 

@@ -1,4 +1,4 @@
-//! Self-play: one game from a random opening to its labelled positions.
+//! Self-play: one game from a randomised opening to its labelled positions.
 
 use std::sync::atomic::AtomicBool;
 
@@ -10,9 +10,12 @@ use search::{Memory, SearchLimits, TranspositionTable};
 use crate::record::{Outcome, RECORD_SIZE, encode};
 use crate::rng::Rng;
 
-/// Random plies before the engine takes over. The parity varies, so both
-/// colours get to play the first real move.
+/// Random plies before the engine takes over, from the start position and from
+/// a given one. One more is played in half of the games, so both colours get
+/// to play the first real move.
 const MIN_RANDOM_PLIES: u64 = 8;
+/// Enough to tell games from the same position apart.
+const MIN_RANDOM_PLIES_FROM_GIVEN: u64 = 1;
 /// Openings the engine already considers decided teach little.
 const MAX_OPENING_SCORE: i32 = 300;
 /// A game is decided once the score stays beyond this for some plies.
@@ -21,14 +24,20 @@ const WIN_PLIES: u32 = 4;
 /// Safety net; such games are drawn in practice.
 const MAX_GAME_PLIES: usize = 400;
 
-/// Plays game number `seed` and returns its encoded training positions.
-/// The result depends only on `seed` and `nodes`.
-pub fn play_game(seed: u64, nodes: u64, tt: &TranspositionTable) -> Vec<[u8; RECORD_SIZE]> {
+/// Plays game number `seed` and returns its encoded training positions. It
+/// starts near one of `openings`, or near the start position if there are none.
+/// The result depends only on `seed`, `nodes` and `openings`.
+pub fn play_game(
+    seed: u64,
+    nodes: u64,
+    openings: &[Position],
+    tt: &TranspositionTable,
+) -> Vec<[u8; RECORD_SIZE]> {
     let mut rng = Rng::new(seed);
     tt.clear();
     let mut memory = Memory::new();
     loop {
-        if let Some((pos, history)) = random_opening(&mut rng)
+        if let Some((pos, history)) = random_opening(&mut rng, openings)
             && let Some(records) = play_from(pos, history, nodes, tt, &mut memory)
         {
             return records;
@@ -36,10 +45,15 @@ pub fn play_game(seed: u64, nodes: u64, tt: &TranspositionTable) -> Vec<[u8; REC
     }
 }
 
-fn random_opening(rng: &mut Rng) -> Option<(Position, Vec<u64>)> {
-    let mut pos = Position::startpos();
+fn random_opening(rng: &mut Rng, openings: &[Position]) -> Option<(Position, Vec<u64>)> {
+    let (mut pos, min_plies) = if openings.is_empty() {
+        (Position::startpos(), MIN_RANDOM_PLIES)
+    } else {
+        let pick = rng.below(openings.len() as u64) as usize;
+        (openings[pick], MIN_RANDOM_PLIES_FROM_GIVEN)
+    };
     let mut history = Vec::with_capacity(MAX_GAME_PLIES);
-    for _ in 0..MIN_RANDOM_PLIES + rng.below(2) {
+    for _ in 0..min_plies + rng.below(2) {
         let moves = legal_moves(&pos);
         if moves.is_empty() {
             return None;
@@ -154,10 +168,28 @@ mod tests {
     #[test]
     fn games_are_reproducible_and_distinct() {
         let tt = TranspositionTable::new(1);
-        let first = play_game(1, 200, &tt);
+        let first = play_game(1, 200, &[], &tt);
         assert!(!first.is_empty());
-        assert_ne!(play_game(2, 200, &tt), first);
-        assert_eq!(play_game(1, 200, &tt), first);
+        assert_ne!(play_game(2, 200, &[], &tt), first);
+        assert_eq!(play_game(1, 200, &[], &tt), first);
+    }
+
+    #[test]
+    fn games_start_near_the_given_positions() {
+        // No mate or stalemate within two plies.
+        let given = Position::from_fen("4r1k1/5pp1/7p/8/8/7P/5PP1/4R1K1 w - - 0 1").unwrap();
+        let mut rng = Rng::new(1);
+        for _ in 0..20 {
+            let (pos, history) = random_opening(&mut rng, &[given]).unwrap();
+            assert_eq!(history[0], given.hash());
+            assert!((1..=2).contains(&history.len()));
+            assert_ne!(pos.hash(), given.hash());
+        }
+        let tt = TranspositionTable::new(1);
+        assert_ne!(
+            play_game(1, 200, &[given], &tt),
+            play_game(2, 200, &[given], &tt)
+        );
     }
 
     #[test]

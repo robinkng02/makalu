@@ -40,6 +40,75 @@ pub fn legal_moves(pos: &Position) -> MoveList {
     list
 }
 
+/// Whether `mv`, which may be any bit pattern, is a legal move. Much cheaper
+/// than generating all moves, except for castling and en passant.
+pub fn is_legal(pos: &Position, mv: Move) -> bool {
+    let us = pos.side_to_move();
+    let (from, to) = (mv.from(), mv.to());
+    let own = pos.color(us);
+    if !own.contains(from) || pos.checkers().more_than_one() && from != pos.king_square(us) {
+        return false;
+    }
+    if mv.is_castle() || mv.is_en_passant() {
+        return legal_moves(pos).contains(&mv);
+    }
+    // Two of the flag patterns stand for nothing.
+    if !mv.is_promotion() && !matches!(mv.flags(), flag::QUIET | flag::DOUBLE_PUSH | flag::CAPTURE)
+    {
+        return false;
+    }
+    let enemy = pos.color(!us);
+    let occupied = own | enemy;
+    if own.contains(to) || mv.is_capture() != enemy.contains(to) {
+        return false;
+    }
+    let king = pos.king_square(us);
+    let piece = pos.piece_on(from).expect("own piece").piece_type();
+    if piece == PieceType::Pawn {
+        let up: i8 = if us == Color::White { 8 } else { -8 };
+        let (start_rank, last_rank) = if us == Color::White { (1, 7) } else { (6, 0) };
+        if mv.is_promotion() != (to.rank() == last_rank) {
+            return false;
+        }
+        let distance = to as i8 - from as i8;
+        let reaches = if mv.is_capture() {
+            attacks::pawn(us, from).contains(to)
+        } else if mv.is_double_push() {
+            distance == 2 * up && from.rank() == start_rank && !occupied.contains(from.offset(up))
+        } else {
+            distance == up
+        };
+        if !reaches {
+            return false;
+        }
+    } else {
+        if mv.is_promotion() || mv.is_double_push() {
+            return false;
+        }
+        let reach = match piece {
+            PieceType::Knight => attacks::knight(from),
+            PieceType::Bishop => attacks::bishop(from, occupied),
+            PieceType::Rook => attacks::rook(from, occupied),
+            PieceType::Queen => attacks::queen(from, occupied),
+            _ => attacks::king(from),
+        };
+        if !reach.contains(to) {
+            return false;
+        }
+        if piece == PieceType::King {
+            return !pos.is_attacked_by(to, !us, occupied ^ from.bb());
+        }
+    }
+    let checkers = pos.checkers();
+    if checkers.any() {
+        let checker = checkers.lsb();
+        if to != checker && !attacks::between(king, checker).contains(to) {
+            return false;
+        }
+    }
+    !pinned_pieces(pos, us, king, occupied).contains(from) || attacks::line(king, from).contains(to)
+}
+
 /// Per-position data shared by all piece generators.
 struct Context {
     king: Square,

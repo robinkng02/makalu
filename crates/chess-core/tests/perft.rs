@@ -4,9 +4,9 @@
 //! node). The full depths run in release mode:
 //! `cargo test --release -p chess-core -- --ignored`
 
-use chess_core::movegen::legal_moves;
+use chess_core::movegen::{is_legal, legal_moves};
 use chess_core::perft::perft;
-use chess_core::{Position, START_FEN};
+use chess_core::{Move, Position, START_FEN};
 
 /// (FEN, [nodes at depth 1, 2, ...])
 const SUITE: &[(&str, &[u64])] = &[
@@ -131,5 +131,29 @@ fn hash_and_invariants_along_tree() {
     }
     for &(fen, _) in SUITE {
         walk(&Position::from_fen(fen).unwrap(), 3);
+    }
+}
+
+/// Compares `is_legal` with the generator for every bit pattern, on `pos` and
+/// on some of the positions reached from it.
+fn check_legality(pos: &Position, depth: u32) {
+    let legal = legal_moves(pos);
+    for raw in 0..=u16::MAX {
+        let mv = Move::from_raw(raw);
+        assert_eq!(is_legal(pos, mv), legal.contains(&mv), "{mv:?} in {pos}");
+    }
+    if depth > 0 {
+        for &mv in legal.iter().step_by(5) {
+            let mut child = *pos;
+            child.make_move(mv);
+            check_legality(&child, depth - 1);
+        }
+    }
+}
+
+#[test]
+fn single_legality_checks_match_the_generator() {
+    for (fen, _) in SUITE {
+        check_legality(&Position::from_fen(fen).unwrap(), 2);
     }
 }

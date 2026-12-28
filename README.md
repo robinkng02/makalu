@@ -17,6 +17,8 @@ Makalu is named after the pyramid-shaped mountain in the Himalayas, the fifth hi
 
 **Strength:** about 3530 Elo on the CCRL Blitz scale (version 0.6.0, one thread). This is our own estimate from 2,016 games (2 min + 1 s per move, adjusted to CCRL's reference computer) against ten engines rated between 3525 and 3649 there, with an uncertainty of about ±20; Makalu has no official rating yet.
 
+Version 0.7.0 is stronger: a build shortly before it beat 0.6.0 by about 78 Elo (±12) in 1,000 direct games at 8 s + 0.08 s per move. Games between two versions of the same engine exaggerate differences, so expect less against other engines; that has not been measured yet.
+
 ## Installation
 
 Download the file for your system from the [releases](../../releases):
@@ -25,9 +27,10 @@ Download the file for your system from the [releases](../../releases):
 |---|---|
 | Windows | `makalu-VERSION-windows-x86-64-v3.exe` |
 | Linux | `makalu-VERSION-linux-x86-64-v3` |
+| Linux and Android (64-bit ARM) | `makalu-VERSION-linux-android-arm64` |
 | macOS (Apple silicon) | `makalu-VERSION-macos-apple-silicon` |
 
-The Windows and Linux files need a processor with AVX2 (most since 2013 from Intel and 2015 from AMD). For anything else, [build Makalu yourself](#building).
+The two x86-64 files need a processor with AVX2 (most since 2013 from Intel and 2015 from AMD). For anything else, [build Makalu yourself](#building).
 
 On Linux and macOS, make the file executable with `chmod +x FILE`. macOS also blocks programs without a paid signature; `xattr -d com.apple.quarantine FILE` allows this one.
 
@@ -39,7 +42,9 @@ Makalu has no board of its own. Add the file as a UCI engine to a chess program 
 |---|---|---|
 | `Hash` | 16 | Memory for the transposition table in MB; more helps in longer games |
 | `Threads` | 1 | Search threads, at most one per processor core |
+| `Ponder` | false | Tells the GUI that Makalu can think on the opponent's time |
 | `Move Overhead` | 10 | Time in ms kept back per move; raise it for online play |
+| `Contempt` | 0 | How much a draw counts against Makalu, in centipawns |
 | `UCI_Chess960` | false | Chess960 castling |
 
 In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate the position) and `go perft <depth>`.
@@ -47,9 +52,9 @@ In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate th
 ## How it works
 
 - **Search:** alpha-beta with iterative deepening, a lock-free transposition table shared by all threads, and selective search: null-move pruning, late move reductions, singular extensions, ProbCut and others.
-- **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 512) × 2 → 8, embedded in the program.
+- **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 768) × 2 → 8, embedded in the program.
 - **Training data:** only positions from games Makalu played against itself, scored by its own search. No games or evaluations of other engines are used.
-- **Testing:** a change that affects playing strength is kept only if it wins a statistical test (SPRT) over up to several thousand games. The results are in the commit messages.
+- **Testing:** changes that affect playing strength go through a statistical test (SPRT) over up to several thousand games, and most are kept only if they pass. The results, including the few accepted without a clear one, are in the commit messages.
 
 ## Building
 
@@ -103,6 +108,8 @@ tools/venv/bin/python training/train.py nets/NAME data/NAME.bin   # writes nets/
 ```
 
 Copy the network to `crates/search/makalu.nnue` and rebuild to use it. `makalu rescore <in> <out> <nodes> <threads>` scores existing positions again with a stronger version.
+
+`training/hard_openings.py` collects positions from match games that the engine lost without seeing it coming. With such a file as a fifth argument, `datagen` starts its games there.
 
 ### Contributing
 

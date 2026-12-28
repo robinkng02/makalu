@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn interrupted_runs_are_continued_and_only_labels_change() {
-        let old = play_game(1, 200, &TranspositionTable::new(1));
+        let old = play_game(1, 200, &[], &TranspositionTable::new(1));
         let dir = std::env::temp_dir().join(format!("makalu-rescore-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (input, output) = (dir.join("in"), dir.join("out"));

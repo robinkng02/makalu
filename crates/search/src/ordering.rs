@@ -9,13 +9,14 @@
 //! moves by history score (butterfly plus continuation history), then
 //! captures that lose material, then under-promotions.
 
-use chess_core::moves::MAX_MOVES;
+use chess_core::moves::{List, MAX_MOVES};
 use chess_core::{Bitboard, Color, Move, MoveList, Piece, PieceType, Position, Square, attacks};
 
 use crate::params;
 use crate::see::see_ge;
 
-const TT_MOVE: i32 = i32::MAX;
+/// Above all others, and small enough for a [`key`].
+const TT_MOVE: i32 = 1 << 22;
 /// Noisy moves sort above quiet moves unless they lose material.
 const NOISY_BASE: i32 = 1 << 20;
 /// Moves losing noisy moves below all quiets, but above under-promotions.
@@ -224,13 +225,34 @@ pub(crate) const fn is_quiet(mv: Move) -> bool {
 /// Ordering value per piece type (pawn … king).
 const ORDER_VALUE: [i32; 6] = [1, 3, 3, 5, 9, 0];
 
+/// Bits of a key that hold the position in the list.
+const POSITION_BITS: u32 = 8;
+const LAST_POSITION: usize = (1 << POSITION_BITS) - 1;
+
+/// Joins the score of a move with its position in the list, so that the
+/// maximum of the keys tells both, the first position among equal scores.
+fn key(score: i32, position: usize) -> i32 {
+    const { assert!(MAX_MOVES <= LAST_POSITION + 1) };
+    score << POSITION_BITS | (LAST_POSITION - position) as i32
+}
+
+/// Score and position of a key.
+fn split(key: i32) -> (i32, usize) {
+    let position = LAST_POSITION - (key as usize & LAST_POSITION);
+    (key >> POSITION_BITS, position)
+}
+
+/// The [`key`] of each move of a list. The caller keeps them, because the
+/// picker itself is moved around, which would copy the whole list.
+pub(crate) type Keys = List<i32, MAX_MOVES>;
+
 /// Hands out moves best-first, sorting lazily (selection sort): after a
 /// beta cutoff the remaining moves are never sorted. Whether a noisy move
 /// loses material is likewise only determined when its turn comes.
 pub(crate) struct MovePicker<'a> {
     pos: &'a Position,
     moves: &'a mut MoveList,
-    scores: [i32; MAX_MOVES],
+    keys: &'a mut Keys,
     next: usize,
     /// End of the moves still to be handed out.
     end: usize,
@@ -239,17 +261,19 @@ pub(crate) struct MovePicker<'a> {
 
 impl<'a> MovePicker<'a> {
     /// `tt_move` (or `Move::NULL`) is searched first if it is in `moves`.
+    /// `keys` is only storage, its content does not matter.
     pub(crate) fn new(
         pos: &'a Position,
         moves: &'a mut MoveList,
+        keys: &'a mut Keys,
         tt_move: Move,
         killers: &Killers,
         history: &History,
         context: &Context,
     ) -> MovePicker<'a> {
-        let mut scores = [0; MAX_MOVES];
-        for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
-            *score = if mv == tt_move {
+        keys.clear();
+        for (position, &mv) in moves.iter().enumerate() {
+            let score = if mv == tt_move {
                 TT_MOVE
             } else if !is_quiet(mv) {
                 score_move(pos, mv) + NOISY_OFFSET + history.get_noisy(pos, mv) / NOISY_DIVISOR
@@ -260,12 +284,13 @@ impl<'a> MovePicker<'a> {
             } else {
                 history.get(pos, mv, context)
             };
+            keys.push(key(score, position));
         }
         let end = moves.len();
         MovePicker {
             pos,
             moves,
-            scores,
+            keys,
             next: 0,
             end,
             skip_losing: false,
@@ -284,12 +309,19 @@ impl<'a> MovePicker<'a> {
         let mut end = self.next;
         for i in self.next..self.end {
             if !is_quiet(self.moves[i]) {
-                self.moves.swap(end, i);
-                self.scores.swap(end, i);
+                self.swap(end, i);
                 end += 1;
             }
         }
         self.end = end;
+    }
+
+    /// Exchanges two moves together with their scores.
+    fn swap(&mut self, i: usize, j: usize) {
+        self.moves.swap(i, j);
+        let [a, b] = [i, j].map(|position| split(self.keys[position]).0);
+        self.keys[i] = key(b, i);
+        self.keys[j] = key(a, j);
     }
 }
 
@@ -298,15 +330,15 @@ impl Iterator for MovePicker<'_> {
 
     fn next(&mut self) -> Option<Move> {
         while self.next < self.end {
-            let best = self.next + first_max(&self.scores[self.next..self.end]);
-            let (mv, score) = (self.moves[best], self.scores[best]);
+            let keys = &self.keys[self.next..self.end];
+            let (score, best) = split(keys.iter().fold(i32::MIN, |max, &key| max.max(key)));
+            let mv = self.moves[best];
             let losing = (NOISY_BASE..TT_MOVE).contains(&score) && !see_ge(self.pos, mv, 0);
             if losing && !self.skip_losing {
-                self.scores[best] -= LOSING_PENALTY;
+                self.keys[best] = key(score - LOSING_PENALTY, best);
                 continue;
             }
-            self.moves.swap(self.next, best);
-            self.scores.swap(self.next, best);
+            self.swap(self.next, best);
             self.next += 1;
             if !losing {
                 return Some(mv);
@@ -314,18 +346,6 @@ impl Iterator for MovePicker<'_> {
         }
         None
     }
-}
-
-/// Index of the first maximum of `scores`, which must not be empty.
-///
-/// Finding the value first and its position second takes two passes, but
-/// both are free of unpredictable branches and the first one vectorises.
-fn first_max(scores: &[i32]) -> usize {
-    let max = scores.iter().fold(i32::MIN, |max, &score| max.max(score));
-    scores
-        .iter()
-        .position(|&score| score == max)
-        .expect("scores is not empty")
 }
 
 pub(crate) fn score_move(pos: &Position, mv: Move) -> i32 {
@@ -375,6 +395,7 @@ mod tests {
         let picked: Vec<Move> = MovePicker::new(
             &pos,
             &mut moves.clone(),
+            &mut Keys::new(),
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
@@ -399,6 +420,7 @@ mod tests {
         let kept = MovePicker::new(
             &pos,
             &mut moves.clone(),
+            &mut Keys::new(),
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
@@ -418,9 +440,11 @@ mod tests {
         let moves = legal_moves(&pos);
         let pick = |skip: bool| -> Vec<Move> {
             let mut list = moves.clone();
+            let mut keys = Keys::new();
             let mut picker = MovePicker::new(
                 &pos,
                 &mut list,
+                &mut keys,
                 Move::NULL,
                 &NO_KILLERS,
                 &History::new(),
@@ -443,12 +467,31 @@ mod tests {
     }
 
     #[test]
+    fn keys_order_by_score_then_position() {
+        let scores = [
+            TT_MOVE,
+            NOISY_BASE,
+            1,
+            0,
+            -1,
+            UNDERPROMOTION - LOSING_PENALTY,
+        ];
+        let keys: Vec<i32> = (scores.iter())
+            .flat_map(|&score| [0, 1, LAST_POSITION].map(|position| key(score, position)))
+            .collect();
+        assert!(keys.is_sorted_by(|a, b| a > b), "{keys:?}");
+        assert_eq!(split(key(-5, 7)), (-5, 7));
+        assert_eq!(split(key(TT_MOVE, LAST_POSITION)), (TT_MOVE, LAST_POSITION));
+    }
+
+    #[test]
     fn tt_move_comes_first() {
         let pos = Position::startpos();
         let tt_move = pos.parse_uci_move("g2g3", false).unwrap();
         let first = MovePicker::new(
             &pos,
             &mut legal_moves(&pos),
+            &mut Keys::new(),
             tt_move,
             &NO_KILLERS,
             &History::new(),
@@ -478,6 +521,7 @@ mod tests {
         let picked: Vec<Move> = MovePicker::new(
             &pos,
             &mut legal_moves(&pos),
+            &mut Keys::new(),
             Move::NULL,
             &killers,
             &history,

@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chess_core::movegen::{generate_all, generate_noisy};
+use chess_core::movegen::{generate_all, generate_noisy, is_legal};
 use chess_core::{Move, MoveList, PieceType, Position};
 
 use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
-    Context, Continuation, History, Killers, MovePicker, PIECE_SQUARES, continuation, is_quiet,
-    moved_piece, push_killer, score_move, threats,
+    Context, Continuation, History, Keys, Killers, MovePicker, PIECE_SQUARES, continuation,
+    is_quiet, moved_piece, push_killer, score_move, threats,
 };
 use crate::params;
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
@@ -40,6 +40,8 @@ pub struct SearchResult {
     /// `Move::NULL` if the root position has no legal moves.
     pub best_move: Move,
     pub score: Score,
+    /// The answer expected to the best move, if the search found one.
+    pub reply: Option<Move>,
     /// Last fully completed depth.
     pub depth: u32,
     pub nodes: u64,
@@ -56,6 +58,9 @@ const NO_EVAL: Score = -INFINITY;
 
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
+
+/// From this depth on, a real search has to confirm a null-move cutoff.
+const NULL_MOVE_VERIFY_DEPTH: i32 = 12;
 
 /// Aspiration windows: first depth to use them and initial half width.
 const ASPIRATION_MIN_DEPTH: i32 = 4;
@@ -136,6 +141,18 @@ fn move_to_front(moves: &mut [Move], mv: Move) {
     }
 }
 
+/// Weakens an evaluation the less material is left to make something of it,
+/// and the closer the fifty-move rule comes. Neutral with about two thirds of
+/// the pieces.
+fn scaled(pos: &Position, eval: Score) -> Score {
+    let count = |piece| pos.pieces(piece).count() as i32;
+    let material = 3 * (count(PieceType::Knight) + count(PieceType::Bishop))
+        + 5 * count(PieceType::Rook)
+        + 9 * count(PieceType::Queen);
+    let clock = i32::from(pos.halfmove_clock());
+    eval * (160 + material) / 200 * (200 - clock) / 200
+}
+
 /// Whether the side to move has a piece other than pawns and king.
 fn has_non_pawn_material(pos: &Position) -> bool {
     let pawns_and_kings = pos.pieces(PieceType::Pawn) | pos.pieces(PieceType::King);
@@ -204,7 +221,10 @@ pub fn search(
             thread::Builder::new()
                 .stack_size(STACK_SIZE)
                 .spawn_scoped(scope, move || {
-                    let limits = SearchLimits::default();
+                    let limits = SearchLimits {
+                        contempt: limits.contempt,
+                        ..Default::default()
+                    };
                     iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
                 })
                 .expect("the system can start a thread");
@@ -234,6 +254,8 @@ fn iterate(
 ) -> SearchResult {
     let mut searcher = Searcher {
         stop,
+        pondering: limits.pondering.as_deref(),
+        contempt: limits.contempt,
         shared_nodes: is_helper.then_some(helper_nodes),
         tt,
         node_limit: limits.nodes.unwrap_or(u64::MAX),
@@ -252,6 +274,7 @@ fn iterate(
         played_conts: [None; MAX_PLY],
         evals: [NO_EVAL; MAX_PLY],
         excluded: [Move::NULL; MAX_PLY],
+        null_move_from: 0,
         root_depth: 0,
         reductions: Reductions::new(),
         evaluator: Evaluator::new(),
@@ -267,6 +290,7 @@ fn iterate(
         } else {
             DRAW
         },
+        reply: None,
         depth: 0,
         nodes: 0,
     };
@@ -301,6 +325,7 @@ fn iterate(
         result = SearchResult {
             best_move,
             score,
+            reply: pv.get(1).copied(),
             depth: depth - u32::from(searcher.aborted),
             nodes: searcher.nodes,
         };
@@ -326,6 +351,8 @@ fn iterate(
 
 struct Searcher<'a> {
     stop: &'a AtomicBool,
+    pondering: Option<&'a AtomicBool>,
+    contempt: Score,
     /// Where a helper thread counts its nodes.
     shared_nodes: Option<&'a AtomicU64>,
     tt: &'a TranspositionTable,
@@ -355,6 +382,8 @@ struct Searcher<'a> {
     /// Move left out of the search at each ply; `Move::NULL` outside of
     /// singularity tests.
     excluded: [Move; MAX_PLY],
+    /// Null moves are allowed from this ply on; raised while one is verified.
+    null_move_from: usize,
     /// Depth of the current iteration.
     root_depth: usize,
     reductions: Reductions,
@@ -497,7 +526,7 @@ impl Searcher<'_> {
         // move of the main search must still be scored as a draw.
         if self.is_repetition(pos) {
             self.pv.clear(ply);
-            return DRAW;
+            return self.draw_score(ply);
         }
         // Check extension: forcing lines are resolved instead of being cut
         // at the horizon. Bounded by MAX_PLY and repetition detection.
@@ -595,6 +624,7 @@ impl Searcher<'_> {
             && !in_check
             && excluded.is_null()
             && depth >= NULL_MOVE_MIN_DEPTH
+            && ply >= self.null_move_from
             && !self.played[ply - 1].is_null()
             && has_non_pawn_material(pos)
             && static_eval >= beta
@@ -619,7 +649,23 @@ impl Searcher<'_> {
             }
             if score >= beta {
                 // A mate found after passing is not proven for real moves.
-                return if score >= MATE_BOUND { beta } else { score };
+                let score = if score >= MATE_BOUND { beta } else { score };
+                if depth < NULL_MOVE_VERIFY_DEPTH || self.null_move_from > 0 {
+                    return score;
+                }
+                // Passing hides slow threats against the king, so the first
+                // plies of this search do without it.
+                let depth = depth - 1 - reduction;
+                self.null_move_from = ply + (3 * depth / 4) as usize;
+                let verified = self.negamax(pos, depth, ply, beta - 1, beta, false);
+                self.null_move_from = 0;
+                if self.aborted {
+                    return 0;
+                }
+                if verified >= beta {
+                    return score;
+                }
+                self.pv.clear(ply);
             }
         }
 
@@ -682,14 +728,23 @@ impl Searcher<'_> {
             }
         }
 
+        // The stored best move often causes a cutoff, so it is searched before
+        // the other moves are even generated.
         let mut moves = MoveList::new();
-        generate_all(pos, &mut moves);
-        if moves.is_empty() {
-            return if in_check { mated_in(ply) } else { DRAW };
+        let first = (tt_move != excluded && is_legal(pos, tt_move)).then_some(tt_move);
+        if first.is_none() {
+            generate_all(pos, &mut moves);
+            if moves.is_empty() {
+                return if in_check {
+                    mated_in(ply)
+                } else {
+                    self.draw_score(ply)
+                };
+            }
         }
         // Checked after mate detection: checkmate on the 100th ply still counts.
         if pos.halfmove_clock() >= 100 {
-            return DRAW;
+            return self.draw_score(ply);
         }
 
         let original_alpha = alpha;
@@ -709,16 +764,38 @@ impl Searcher<'_> {
             ],
             threats: threats(pos),
         };
-        let mut picker = MovePicker::new(
-            pos,
-            &mut moves,
-            tt_move,
-            &self.killers[ply],
-            self.history,
-            &context,
-        );
+        let mut keys = Keys::new();
+        let mut unsorted = Some((&mut moves, &mut keys));
+        let mut picker = None;
         let mut picked = 0;
-        while let Some(mv) = picker.next() {
+        loop {
+            let next = if picked == 0 && first.is_some() {
+                first
+            } else {
+                picker
+                    .get_or_insert_with(|| {
+                        let (moves, keys) = unsorted.take().expect("the picker is made once");
+                        if first.is_some() {
+                            generate_all(pos, moves);
+                        }
+                        let mut picker = MovePicker::new(
+                            pos,
+                            moves,
+                            keys,
+                            tt_move,
+                            &self.killers[ply],
+                            self.history,
+                            &context,
+                        );
+                        if first.is_some() {
+                            // It comes first again, but has been searched.
+                            picker.next();
+                        }
+                        picker
+                    })
+                    .next()
+            };
+            let Some(mv) = next else { break };
             if mv == excluded {
                 continue;
             }
@@ -734,7 +811,9 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && quiets_tried.len() >= lmp_threshold(depth)
             {
-                picker.skip_quiets();
+                if let Some(picker) = &mut picker {
+                    picker.skip_quiets();
+                }
                 continue;
             }
             // Futility pruning: near the horizon, a quiet move cannot lift a
@@ -746,7 +825,9 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && static_eval + params::fp_base() + params::fp_margin() * depth <= alpha
             {
-                picker.skip_quiets();
+                if let Some(picker) = &mut picker {
+                    picker.skip_quiets();
+                }
                 continue;
             }
             // Near the horizon, moves that lose too much material in the
@@ -768,6 +849,7 @@ impl Searcher<'_> {
             {
                 continue;
             }
+            self.tt.prefetch(pos.likely_hash_after(mv));
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -867,9 +949,11 @@ impl Searcher<'_> {
     ) -> Option<Score> {
         let mut moves = MoveList::new();
         generate_noisy(pos, &mut moves);
+        let mut keys = Keys::new();
         let picker = MovePicker::new(
             pos,
             &mut moves,
+            &mut keys,
             Move::NULL,
             &NO_KILLERS,
             self.history,
@@ -906,9 +990,18 @@ impl Searcher<'_> {
         found
     }
 
+    /// A draw from the view of the side to move at `ply`.
+    fn draw_score(&self, ply: usize) -> Score {
+        if ply.is_multiple_of(2) {
+            DRAW - self.contempt
+        } else {
+            DRAW + self.contempt
+        }
+    }
+
     /// Network evaluation, corrected by what the search has learned.
     fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
-        let eval = self.evaluator.evaluate(pos, ply);
+        let eval = scaled(pos, self.evaluator.evaluate(pos, ply));
         self.correction.apply(pos, self.last_moves(ply), eval)
     }
 
@@ -953,9 +1046,11 @@ impl Searcher<'_> {
         }
 
         // Losing captures cannot beat standing pat; evasions are all searched.
+        let mut keys = Keys::new();
         let mut picker = MovePicker::new(
             pos,
             &mut moves,
+            &mut keys,
             Move::NULL,
             &NO_KILLERS,
             self.history,
@@ -1009,10 +1104,14 @@ impl Searcher<'_> {
             let hard_expired = self
                 .deadlines
                 .hard
-                .is_some_and(|t| self.start.elapsed() >= t);
+                .is_some_and(|t| self.start.elapsed() >= t && !self.is_pondering());
             self.aborted = hard_expired || self.stop.load(Ordering::Relaxed);
         }
         self.aborted
+    }
+
+    fn is_pondering(&self) -> bool {
+        self.pondering.is_some_and(|p| p.load(Ordering::Relaxed))
     }
 
     /// Whether another iteration should not be started. A best move that took
@@ -1028,7 +1127,7 @@ impl Searcher<'_> {
             } else {
                 soft
             };
-            Some(self.start.elapsed() >= scaled)
+            Some(self.start.elapsed() >= scaled && !self.is_pondering())
         };
         self.stop.load(Ordering::Relaxed)
             || self.nodes >= self.node_limit

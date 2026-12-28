@@ -188,6 +188,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--wdl", type=float, default=0.3, help="weight of the game result vs. the search score")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--init", type=Path, help="NAME.pt to continue from, for a second stage")
     args = parser.parse_args()
     if args.name.with_name(args.name.name + ".nnue").exists():
         sys.exit(f"{args.name}.nnue exists already")
@@ -205,7 +206,10 @@ def main() -> None:
     training = records[:-held_out].to(device)
     print(f"{len(training):,} training and {held_out:,} validation positions on {device}", flush=True)
 
-    net = Network(args.hidden).to(device)
+    net = Network(args.hidden)
+    if args.init:
+        net.load_state_dict(torch.load(args.init, map_location="cpu", weights_only=True))
+    net = net.to(device)
     optimiser = torch.optim.Adam(net.parameters(), lr=args.lr)
     steps = len(training) // args.batch
     if steps == 0:

@@ -47,7 +47,7 @@ In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate th
 ## How it works
 
 - **Search:** alpha-beta with iterative deepening, a lock-free transposition table shared by all threads, and selective search: null-move pruning, late move reductions, singular extensions, ProbCut and others.
-- **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 512) × 2 → 8, embedded in the program.
+- **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 768) × 2 → 8, embedded in the program.
 - **Training data:** only positions from games Makalu played against itself, scored by its own search. No games or evaluations of other engines are used.
 - **Testing:** a change that affects playing strength is kept only if it wins a statistical test (SPRT) over up to several thousand games. The results are in the commit messages.
 

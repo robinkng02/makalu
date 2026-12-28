@@ -1,4 +1,4 @@
-//! Neural network evaluation: (768 -> 512) x 2 -> 8 with SCReLU activation.
+//! Neural network evaluation: (768 -> 768) x 2 -> 8 with SCReLU activation.
 //!
 //! The 768 inputs are piece type x own/opponent x square. The first layer
 //! ("accumulator") sees the board once from each colour's side. Since a move
@@ -18,7 +18,7 @@ use chess_core::{Bitboard, Color, PieceType, Position};
 use crate::score::{DRAW, MATE_BOUND, MAX_PLY, Score};
 
 const INPUTS: usize = 768;
-const HIDDEN: usize = 512;
+const HIDDEN: usize = 768;
 const BUCKETS: usize = 8;
 
 /// Quantisation factors of the first layer and of the output weights.

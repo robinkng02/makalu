@@ -14,8 +14,8 @@ use crate::correction::Correction;
 use crate::limits::{Deadlines, SearchLimits};
 use crate::nnue::Evaluator;
 use crate::ordering::{
-    Context, Continuation, History, Killers, MovePicker, PIECE_SQUARES, continuation, is_quiet,
-    moved_piece, push_killer, score_move, threats,
+    Context, Continuation, History, Killers, MovePicker, PIECE_SQUARES, Scores, continuation,
+    is_quiet, moved_piece, push_killer, score_move, threats,
 };
 use crate::params;
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
@@ -735,7 +735,8 @@ impl Searcher<'_> {
             ],
             threats: threats(pos),
         };
-        let mut unsorted = Some(&mut moves);
+        let mut scores = Scores::new();
+        let mut unsorted = Some((&mut moves, &mut scores));
         let mut picker = None;
         let mut picked = 0;
         loop {
@@ -744,13 +745,14 @@ impl Searcher<'_> {
             } else {
                 picker
                     .get_or_insert_with(|| {
-                        let moves = unsorted.take().expect("the picker is made once");
+                        let (moves, scores) = unsorted.take().expect("the picker is made once");
                         if first.is_some() {
                             generate_all(pos, moves);
                         }
                         let mut picker = MovePicker::new(
                             pos,
                             moves,
+                            scores,
                             tt_move,
                             &self.killers[ply],
                             self.history,
@@ -918,9 +920,11 @@ impl Searcher<'_> {
     ) -> Option<Score> {
         let mut moves = MoveList::new();
         generate_noisy(pos, &mut moves);
+        let mut scores = Scores::new();
         let picker = MovePicker::new(
             pos,
             &mut moves,
+            &mut scores,
             Move::NULL,
             &NO_KILLERS,
             self.history,
@@ -1013,9 +1017,11 @@ impl Searcher<'_> {
         }
 
         // Losing captures cannot beat standing pat; evasions are all searched.
+        let mut scores = Scores::new();
         let mut picker = MovePicker::new(
             pos,
             &mut moves,
+            &mut scores,
             Move::NULL,
             &NO_KILLERS,
             self.history,

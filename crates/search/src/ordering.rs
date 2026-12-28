@@ -224,13 +224,17 @@ pub(crate) const fn is_quiet(mv: Move) -> bool {
 /// Ordering value per piece type (pawn … king).
 const ORDER_VALUE: [i32; 6] = [1, 3, 3, 5, 9, 0];
 
+/// Ordering scores of a move list. The caller keeps them, because the picker
+/// itself is moved around, which would copy the whole list.
+pub(crate) type Scores = List<i32, MAX_MOVES>;
+
 /// Hands out moves best-first, sorting lazily (selection sort): after a
 /// beta cutoff the remaining moves are never sorted. Whether a noisy move
 /// loses material is likewise only determined when its turn comes.
 pub(crate) struct MovePicker<'a> {
     pos: &'a Position,
     moves: &'a mut MoveList,
-    scores: List<i32, MAX_MOVES>,
+    scores: &'a mut Scores,
     next: usize,
     /// End of the moves still to be handed out.
     end: usize,
@@ -239,15 +243,17 @@ pub(crate) struct MovePicker<'a> {
 
 impl<'a> MovePicker<'a> {
     /// `tt_move` (or `Move::NULL`) is searched first if it is in `moves`.
+    /// `scores` is only storage, its content does not matter.
     pub(crate) fn new(
         pos: &'a Position,
         moves: &'a mut MoveList,
+        scores: &'a mut Scores,
         tt_move: Move,
         killers: &Killers,
         history: &History,
         context: &Context,
     ) -> MovePicker<'a> {
-        let mut scores = List::new();
+        scores.clear();
         for &mv in moves.iter() {
             scores.push(if mv == tt_move {
                 TT_MOVE
@@ -375,6 +381,7 @@ mod tests {
         let picked: Vec<Move> = MovePicker::new(
             &pos,
             &mut moves.clone(),
+            &mut Scores::new(),
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
@@ -399,6 +406,7 @@ mod tests {
         let kept = MovePicker::new(
             &pos,
             &mut moves.clone(),
+            &mut Scores::new(),
             Move::NULL,
             &NO_KILLERS,
             &History::new(),
@@ -418,9 +426,11 @@ mod tests {
         let moves = legal_moves(&pos);
         let pick = |skip: bool| -> Vec<Move> {
             let mut list = moves.clone();
+            let mut scores = Scores::new();
             let mut picker = MovePicker::new(
                 &pos,
                 &mut list,
+                &mut scores,
                 Move::NULL,
                 &NO_KILLERS,
                 &History::new(),
@@ -449,6 +459,7 @@ mod tests {
         let first = MovePicker::new(
             &pos,
             &mut legal_moves(&pos),
+            &mut Scores::new(),
             tt_move,
             &NO_KILLERS,
             &History::new(),
@@ -478,6 +489,7 @@ mod tests {
         let picked: Vec<Move> = MovePicker::new(
             &pos,
             &mut legal_moves(&pos),
+            &mut Scores::new(),
             Move::NULL,
             &killers,
             &history,

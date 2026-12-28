@@ -25,9 +25,10 @@ Download the file for your system from the [releases](../../releases):
 |---|---|
 | Windows | `makalu-VERSION-windows-x86-64-v3.exe` |
 | Linux | `makalu-VERSION-linux-x86-64-v3` |
+| Linux and Android (64-bit ARM) | `makalu-VERSION-linux-android-arm64` |
 | macOS (Apple silicon) | `makalu-VERSION-macos-apple-silicon` |
 
-The Windows and Linux files need a processor with AVX2 (most since 2013 from Intel and 2015 from AMD). For anything else, [build Makalu yourself](#building).
+The two x86-64 files need a processor with AVX2 (most since 2013 from Intel and 2015 from AMD). For anything else, [build Makalu yourself](#building).
 
 On Linux and macOS, make the file executable with `chmod +x FILE`. macOS also blocks programs without a paid signature; `xattr -d com.apple.quarantine FILE` allows this one.
 

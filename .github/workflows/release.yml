@@ -17,6 +17,8 @@ jobs:
           - { os: windows-latest, cpu: x86-64-v3, name: windows-x86-64-v3.exe }
           - { os: ubuntu-22.04, cpu: x86-64-v3, name: linux-x86-64-v3 }
           - { os: macos-latest, cpu: apple-m1, name: macos-apple-silicon }
+          # Linked statically, so the same file runs on Android.
+          - { os: ubuntu-24.04-arm, cpu: generic, name: linux-android-arm64, target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -24,7 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
-      - run: scripts/build-release.sh ${{ matrix.cpu }} "makalu-${GITHUB_REF_NAME#v}-${{ matrix.name }}"
+      - if: matrix.target
+        run: rustup target add ${{ matrix.target }}
+      - run: scripts/build-release.sh ${{ matrix.cpu }} "makalu-${GITHUB_REF_NAME#v}-${{ matrix.name }}" ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}

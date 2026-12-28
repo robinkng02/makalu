@@ -57,6 +57,9 @@ const NO_EVAL: Score = -INFINITY;
 /// Shallower nodes are cheap enough to search without the null-move gamble.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
+/// From this depth on, a real search has to confirm a null-move cutoff.
+const NULL_MOVE_VERIFY_DEPTH: i32 = 12;
+
 /// Aspiration windows: first depth to use them and initial half width.
 const ASPIRATION_MIN_DEPTH: i32 = 4;
 
@@ -268,6 +271,7 @@ fn iterate(
         played_conts: [None; MAX_PLY],
         evals: [NO_EVAL; MAX_PLY],
         excluded: [Move::NULL; MAX_PLY],
+        null_move_from: 0,
         root_depth: 0,
         reductions: Reductions::new(),
         evaluator: Evaluator::new(),
@@ -372,6 +376,8 @@ struct Searcher<'a> {
     /// Move left out of the search at each ply; `Move::NULL` outside of
     /// singularity tests.
     excluded: [Move; MAX_PLY],
+    /// Null moves are allowed from this ply on; raised while one is verified.
+    null_move_from: usize,
     /// Depth of the current iteration.
     root_depth: usize,
     reductions: Reductions,
@@ -612,6 +618,7 @@ impl Searcher<'_> {
             && !in_check
             && excluded.is_null()
             && depth >= NULL_MOVE_MIN_DEPTH
+            && ply >= self.null_move_from
             && !self.played[ply - 1].is_null()
             && has_non_pawn_material(pos)
             && static_eval >= beta
@@ -636,7 +643,23 @@ impl Searcher<'_> {
             }
             if score >= beta {
                 // A mate found after passing is not proven for real moves.
-                return if score >= MATE_BOUND { beta } else { score };
+                let score = if score >= MATE_BOUND { beta } else { score };
+                if depth < NULL_MOVE_VERIFY_DEPTH || self.null_move_from > 0 {
+                    return score;
+                }
+                // Passing hides slow threats against the king, so the first
+                // plies of this search do without it.
+                let depth = depth - 1 - reduction;
+                self.null_move_from = ply + (3 * depth / 4) as usize;
+                let verified = self.negamax(pos, depth, ply, beta - 1, beta, false);
+                self.null_move_from = 0;
+                if self.aborted {
+                    return 0;
+                }
+                if verified >= beta {
+                    return score;
+                }
+                self.pv.clear(ply);
             }
         }
 

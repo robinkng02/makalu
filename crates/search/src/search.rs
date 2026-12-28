@@ -136,6 +136,18 @@ fn move_to_front(moves: &mut [Move], mv: Move) {
     }
 }
 
+/// Weakens an evaluation the less material is left to make something of it,
+/// and the closer the fifty-move rule comes. Neutral with about two thirds of
+/// the pieces.
+fn scaled(pos: &Position, eval: Score) -> Score {
+    let count = |piece| pos.pieces(piece).count() as i32;
+    let material = 3 * (count(PieceType::Knight) + count(PieceType::Bishop))
+        + 5 * count(PieceType::Rook)
+        + 9 * count(PieceType::Queen);
+    let clock = i32::from(pos.halfmove_clock());
+    eval * (160 + material) / 200 * (200 - clock) / 200
+}
+
 /// Whether the side to move has a piece other than pawns and king.
 fn has_non_pawn_material(pos: &Position) -> bool {
     let pawns_and_kings = pos.pieces(PieceType::Pawn) | pos.pieces(PieceType::King);
@@ -938,7 +950,7 @@ impl Searcher<'_> {
 
     /// Network evaluation, corrected by what the search has learned.
     fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
-        let eval = self.evaluator.evaluate(pos, ply);
+        let eval = scaled(pos, self.evaluator.evaluate(pos, ply));
         self.correction.apply(pos, self.last_moves(ply), eval)
     }
 

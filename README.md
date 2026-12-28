@@ -109,7 +109,7 @@ tools/venv/bin/python training/train.py nets/NAME data/NAME.bin   # writes nets/
 
 Copy the network to `crates/search/makalu.nnue` and rebuild to use it. `makalu rescore <in> <out> <nodes> <threads>` scores existing positions again with a stronger version.
 
-`training/hard_openings.py` collects positions from match games that the engine lost without seeing it coming. With such a file as a fifth argument, `datagen` starts its games there.
+Two scripts collect positions that the engine misjudges: `training/hard_openings.py` from match games that went worse than it thought, and `training/misjudged.py` by comparing short with long searches. With such a file as a fifth argument, `datagen` starts its games there.
 
 ### Contributing
 

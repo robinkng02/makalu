@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use chess_core::Move;
 
+use crate::huge_pages;
 use crate::score::{MATE_BOUND, Score};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,27 +171,11 @@ impl TranspositionTable {
     }
 }
 
-/// `count` empty entries, in huge pages where the system offers them on
-/// request: nearly every access hits another page, and with small ones the
-/// processor keeps looking up addresses.
+/// `count` empty entries. Nearly every access hits another page.
 #[allow(unsafe_code)]
 fn allocate(count: usize) -> Box<[AtomicU64]> {
     let entries = Box::<[AtomicU64]>::new_zeroed_slice(count);
-    #[cfg(target_os = "linux")]
-    {
-        use std::ffi::{c_int, c_void};
-        unsafe extern "C" {
-            fn madvise(address: *mut c_void, length: usize, advice: c_int) -> c_int;
-        }
-        const PAGE: usize = 4096;
-        const MADV_HUGEPAGE: c_int = 14;
-        let start = entries.as_ptr().cast::<u8>();
-        let skipped = start.align_offset(PAGE);
-        let length = size_of_val(&*entries).saturating_sub(skipped) / PAGE * PAGE;
-        // SAFETY: only whole pages inside the allocation, whose content the
-        // advice does not change. If the system refuses, small pages remain.
-        unsafe { madvise(start.add(skipped).cast_mut().cast(), length, MADV_HUGEPAGE) };
-    }
+    huge_pages::advise(&*entries);
     // SAFETY: all zeros is a valid `AtomicU64`.
     unsafe { entries.assume_init() }
 }

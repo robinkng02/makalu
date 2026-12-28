@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 use chess_core::moves::List;
 use chess_core::{Bitboard, Color, Piece, PieceType, Position, Square};
 
+use crate::huge_pages;
 use crate::score::{DRAW, MATE_BOUND, MAX_PLY, Score};
 
 const INPUTS: usize = 768;
@@ -29,6 +30,8 @@ const QB: i32 = 64;
 static FILE: &[u8] = include_bytes!("../makalu.nnue");
 static NETWORK: LazyLock<Box<Network>> = LazyLock::new(|| Network::parse(FILE));
 
+/// Aligned to a huge page, so that all of it lies in such pages.
+#[repr(align(0x20_0000))]
 struct Network {
     feature_weights: [[i16; HIDDEN]; INPUTS],
     feature_biases: [i16; HIDDEN],
@@ -60,13 +63,8 @@ impl Network {
             .iter()
             .map(|&bytes| i16::from_le_bytes(bytes));
 
-        let mut net = Box::new(Network {
-            feature_weights: [[0; HIDDEN]; INPUTS],
-            feature_biases: [0; HIDDEN],
-            output_weights: [[[0; HIDDEN]; 2]; BUCKETS],
-            output_biases: [0; BUCKETS],
-            scale: u32_at(12) as i32,
-        });
+        let mut net = Network::empty();
+        net.scale = u32_at(12) as i32;
         let Network {
             feature_weights,
             feature_biases,
@@ -86,6 +84,14 @@ impl Network {
             *target = i32::from_le_bytes(bytes);
         }
         net
+    }
+
+    #[allow(unsafe_code)]
+    fn empty() -> Box<Network> {
+        let net = Box::<Network>::new_zeroed();
+        huge_pages::advise(&*net);
+        // SAFETY: all fields are integers, for which zeros are valid.
+        unsafe { net.assume_init() }
     }
 
     /// Evaluation of a position with `count` pieces.

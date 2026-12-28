@@ -5,7 +5,7 @@
 //! only changes a few inputs, accumulators are updated from a similar
 //! position instead of being computed from scratch. A side whose king is on
 //! files e-h sees the board mirrored, so only a king crossing the middle
-//! needs a fresh start for its half. The number of pieces on
+//! needs another start for its half. The number of pieces on
 //! the board selects one of the 8 outputs.
 //!
 //! The network is trained by `training/train.py`, which also defines the
@@ -104,11 +104,67 @@ type Half = [i16; HIDDEN];
 ///
 /// Written so the compiler vectorises it: `|w| <= 127`, so the first product
 /// fits 16 bits. Partial sums may wrap, the total fits.
-fn screlu_dot(values: &Half, weights: &Half) -> i32 {
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
+fn plain_screlu_dot(values: &Half, weights: &Half) -> i32 {
     values.iter().zip(weights).fold(0i32, |sum, (&x, &w)| {
         let x = x.clamp(0, QA as i16);
         sum.wrapping_add(i32::from(x.wrapping_mul(w)) * i32::from(x))
     })
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+use plain_screlu_dot as screlu_dot;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use x86::screlu_dot;
+
+/// Compilers use only half the width of the registers for the plain version.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod x86 {
+    #[cfg(not(target_feature = "avx512bw"))]
+    use std::arch::x86_64::{
+        __m256i as Register, _mm256_add_epi32 as add, _mm256_loadu_si256 as load,
+        _mm256_madd_epi16 as multiply_and_add_pairs, _mm256_max_epi16 as max,
+        _mm256_min_epi16 as min, _mm256_mullo_epi16 as multiply, _mm256_set1_epi16 as all,
+    };
+    #[cfg(target_feature = "avx512bw")]
+    use std::arch::x86_64::{
+        __m512i as Register, _mm512_add_epi32 as add, _mm512_loadu_si512 as load,
+        _mm512_madd_epi16 as multiply_and_add_pairs, _mm512_max_epi16 as max,
+        _mm512_min_epi16 as min, _mm512_mullo_epi16 as multiply, _mm512_set1_epi16 as all,
+    };
+
+    use super::{HIDDEN, Half, QA};
+
+    /// Values per register.
+    const LANES: usize = size_of::<Register>() / 2;
+    /// Independent sums, so that no addition waits for the one before.
+    const SUMS: usize = 4;
+
+    /// Same as `plain_screlu_dot`.
+    #[allow(unsafe_code)]
+    pub(super) fn screlu_dot(values: &Half, weights: &Half) -> i32 {
+        const { assert!(HIDDEN.is_multiple_of(SUMS * LANES)) };
+        let values = values.as_chunks::<LANES>().0.as_chunks::<SUMS>().0;
+        let weights = weights.as_chunks::<LANES>().0.as_chunks::<SUMS>().0;
+        // SAFETY: the instructions are enabled for the whole program, see the
+        // cfg above. Each load is unaligned and covers exactly the array of
+        // `LANES` values the reference points to. A register is plain data of
+        // the same size as the array of sums.
+        let sums: [i32; LANES / 2] = unsafe {
+            let (zero, one) = (all(0), all(QA as i16));
+            let mut sums = [zero; SUMS];
+            for (values, weights) in values.iter().zip(weights) {
+                for (sum, (x, w)) in sums.iter_mut().zip(values.iter().zip(weights)) {
+                    let x = min(max(load(x.as_ptr().cast()), zero), one);
+                    let product = multiply(x, load(w.as_ptr().cast()));
+                    *sum = add(*sum, multiply_and_add_pairs(product, x));
+                }
+            }
+            let [a, b, c, d] = sums;
+            std::mem::transmute::<Register, _>(add(add(a, b), add(c, d)))
+        };
+        sums.iter().fold(0, |total, &sum| total.wrapping_add(sum))
+    }
 }
 
 /// How a side sees the board: from its own first rank, and mirrored if its
@@ -211,37 +267,55 @@ impl Changes {
     }
 }
 
-/// Writes `base` with the given changes applied to `target`. The two usual
-/// cases, a plain move and a capture, take a single pass over the layer.
+/// Writes `base` with the given changes applied to `target`, in as few passes
+/// over the layer as possible: a plain move and a capture take one each.
 fn apply(net: &Network, view: View, base: &Half, changes: &Changes, target: &mut Half) {
     let weights = |&change: &Change| &net.feature_weights[view.feature(change)];
-    match (changes.removed.as_slice(), changes.added.as_slice()) {
-        ([from], [to]) => {
-            let (from, to) = (weights(from), weights(to));
+    let (mut removed, mut added) = (changes.removed.as_slice(), changes.added.as_slice());
+    // Only the first pass reads the base, later ones continue on the target.
+    let mut base = Some(base);
+    while let ([from, rest @ ..], [to, later @ ..]) = (removed, added) {
+        removed = match rest {
+            [captured, others @ ..] if rest.len() > later.len() => {
+                let from = [weights(from), weights(captured)];
+                replace(target, base.take(), from, weights(to));
+                others
+            }
+            _ => {
+                replace(target, base.take(), [weights(from)], weights(to));
+                rest
+            }
+        };
+        added = later;
+    }
+    if let Some(base) = base {
+        *target = *base;
+    }
+    for change in removed {
+        for (value, weight) in target.iter_mut().zip(weights(change)) {
+            *value = value.wrapping_sub(*weight);
+        }
+    }
+    for change in added {
+        for (value, weight) in target.iter_mut().zip(weights(change)) {
+            *value = value.wrapping_add(*weight);
+        }
+    }
+}
+
+/// One pass that takes the inputs `from` out and puts `to` in. Reads `base`,
+/// or `target` itself if there is none.
+fn replace<const N: usize>(target: &mut Half, base: Option<&Half>, from: [&Half; N], to: &Half) {
+    let change = |i: usize| from.iter().fold(to[i], |sum, w| sum.wrapping_sub(w[i]));
+    match base {
+        Some(base) => {
             for i in 0..HIDDEN {
-                target[i] = base[i].wrapping_add(to[i]).wrapping_sub(from[i]);
+                target[i] = base[i].wrapping_add(change(i));
             }
         }
-        ([from, captured], [to]) => {
-            let (from, captured, to) = (weights(from), weights(captured), weights(to));
-            for i in 0..HIDDEN {
-                target[i] = base[i]
-                    .wrapping_add(to[i])
-                    .wrapping_sub(from[i])
-                    .wrapping_sub(captured[i]);
-            }
-        }
-        (removed, added) => {
-            *target = *base;
-            for change in removed {
-                for (value, weight) in target.iter_mut().zip(weights(change)) {
-                    *value = value.wrapping_sub(*weight);
-                }
-            }
-            for change in added {
-                for (value, weight) in target.iter_mut().zip(weights(change)) {
-                    *value = value.wrapping_add(*weight);
-                }
+        None => {
+            for (i, value) in target.iter_mut().enumerate() {
+                *value = value.wrapping_add(change(i));
             }
         }
     }
@@ -255,6 +329,9 @@ fn apply(net: &Network, view: View, base: &Half, changes: &Changes, target: &mut
 pub struct Evaluator {
     net: &'static Network,
     stack: Box<[Accumulator]>,
+    /// By colour and half of the board its king is on: the accumulator after
+    /// the last crossing to it. Closer to the next one than an empty board.
+    crossings: Box<[[(Half, Pieces); 2]; 2]>,
 }
 
 impl Evaluator {
@@ -268,6 +345,7 @@ impl Evaluator {
         Evaluator {
             net,
             stack: vec![empty; MAX_PLY].into_boxed_slice(),
+            crossings: Box::new([[(net.feature_biases, Pieces::NONE); 2]; 2]),
         }
     }
 
@@ -277,6 +355,26 @@ impl Evaluator {
             return DRAW;
         }
         let pieces = Pieces::of(pos);
+        let views = Color::ALL.map(|color| View::of(color, pos));
+        // The search often evaluates a node again, for example to search it
+        // deeper. Then everything is in place.
+        let known = &self.stack[ply];
+        if known.views != views || known.pieces.difference(&pieces).any() {
+            self.update(pieces, views, ply);
+        }
+
+        let halves = &self.stack[ply].halves;
+        let us = pos.side_to_move();
+        let score = self.net.output(
+            &halves[us.index()],
+            &halves[(!us).index()],
+            pos.occupied().count(),
+        );
+        score.clamp(1 - MATE_BOUND, MATE_BOUND - 1)
+    }
+
+    /// Computes the accumulator of `ply` from the closest one.
+    fn update(&mut self, pieces: Pieces, views: [View; 2], ply: usize) {
         // The parent is usually one move away. If it was not evaluated on
         // this path, a sibling or grandparent can be closer.
         let parent = ply.saturating_sub(1);
@@ -289,13 +387,13 @@ impl Evaluator {
                 .expect("range is not empty")
         };
         let changes = Changes::between(&self.stack[base].pieces, &pieces);
-        for color in Color::ALL {
-            let i = color.index();
-            let view = View::of(color, pos);
+        for (i, view) in views.into_iter().enumerate() {
             if view != self.stack[base].views[i] {
-                let all = Changes::between(&Pieces::NONE, &pieces);
+                let (half, known) = &mut self.crossings[i][usize::from(view.flip & 1)];
+                let changes = Changes::between(known, &pieces);
                 let target = &mut self.stack[ply].halves[i];
-                apply(self.net, view, &self.net.feature_biases, &all, target);
+                apply(self.net, view, half, &changes, target);
+                (*half, *known) = (*target, pieces);
             } else if base == ply {
                 // Rare enough (siblings) that a copy of the old values is fine.
                 let old = self.stack[ply].halves[i];
@@ -311,18 +409,9 @@ impl Evaluator {
                 let target = &mut rest[0].halves[i];
                 apply(self.net, view, &before[base].halves[i], &changes, target);
             }
-            self.stack[ply].views[i] = view;
         }
-        let accumulator = &mut self.stack[ply];
-        accumulator.pieces = pieces;
-
-        let us = pos.side_to_move();
-        let score = self.net.output(
-            &accumulator.halves[us.index()],
-            &accumulator.halves[(!us).index()],
-            pos.occupied().count(),
-        );
-        score.clamp(1 - MATE_BOUND, MATE_BOUND - 1)
+        self.stack[ply].views = views;
+        self.stack[ply].pieces = pieces;
     }
 }
 
@@ -373,6 +462,25 @@ mod tests {
             walk(&mut evaluator, &pos, 0, 2, &mut count);
         }
         assert!(count > 3_000, "{count}");
+    }
+
+    #[test]
+    fn output_layer_matches_its_definition() {
+        // Covers values below, inside and above the clamped range.
+        let mut state = 1u32;
+        let mut random = |low: i32, high: i32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (low + (state >> 8) as i32 % (high - low + 1)) as i16
+        };
+        for _ in 0..100 {
+            let values: Half = std::array::from_fn(|_| random(-400, 700));
+            let weights: Half = std::array::from_fn(|_| random(-127, 127));
+            let exact: i32 = (values.iter().zip(&weights))
+                .map(|(&x, &w)| i32::from(x).clamp(0, QA).pow(2) * i32::from(w))
+                .sum();
+            assert_eq!(plain_screlu_dot(&values, &weights), exact);
+            assert_eq!(screlu_dot(&values, &weights), exact);
+        }
     }
 
     #[test]

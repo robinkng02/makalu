@@ -1,5 +1,7 @@
 //! Search limits and time allocation.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use chess_core::Color;
@@ -15,6 +17,10 @@ pub struct SearchLimits {
     pub increment: [Duration; 2],
     pub moves_to_go: Option<u32>,
     pub infinite: bool,
+    /// While this is set, the opponent is still thinking about the move that
+    /// led to the position, and no time limit applies. Once it is cleared, the
+    /// time spent so far counts as thinking time.
+    pub pondering: Option<Arc<AtomicBool>>,
     /// Safety margin for communication and process latency.
     pub move_overhead: Duration,
     /// How much worse than equal a draw counts for the side to move at the

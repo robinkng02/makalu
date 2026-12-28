@@ -40,6 +40,8 @@ pub struct SearchResult {
     /// `Move::NULL` if the root position has no legal moves.
     pub best_move: Move,
     pub score: Score,
+    /// The answer expected to the best move, if the search found one.
+    pub reply: Option<Move>,
     /// Last fully completed depth.
     pub depth: u32,
     pub nodes: u64,
@@ -252,6 +254,7 @@ fn iterate(
 ) -> SearchResult {
     let mut searcher = Searcher {
         stop,
+        pondering: limits.pondering.as_deref(),
         contempt: limits.contempt,
         shared_nodes: is_helper.then_some(helper_nodes),
         tt,
@@ -287,6 +290,7 @@ fn iterate(
         } else {
             DRAW
         },
+        reply: None,
         depth: 0,
         nodes: 0,
     };
@@ -321,6 +325,7 @@ fn iterate(
         result = SearchResult {
             best_move,
             score,
+            reply: pv.get(1).copied(),
             depth: depth - u32::from(searcher.aborted),
             nodes: searcher.nodes,
         };
@@ -346,6 +351,7 @@ fn iterate(
 
 struct Searcher<'a> {
     stop: &'a AtomicBool,
+    pondering: Option<&'a AtomicBool>,
     contempt: Score,
     /// Where a helper thread counts its nodes.
     shared_nodes: Option<&'a AtomicU64>,
@@ -1098,10 +1104,14 @@ impl Searcher<'_> {
             let hard_expired = self
                 .deadlines
                 .hard
-                .is_some_and(|t| self.start.elapsed() >= t);
+                .is_some_and(|t| self.start.elapsed() >= t && !self.is_pondering());
             self.aborted = hard_expired || self.stop.load(Ordering::Relaxed);
         }
         self.aborted
+    }
+
+    fn is_pondering(&self) -> bool {
+        self.pondering.is_some_and(|p| p.load(Ordering::Relaxed))
     }
 
     /// Whether another iteration should not be started. A best move that took
@@ -1117,7 +1127,7 @@ impl Searcher<'_> {
             } else {
                 soft
             };
-            Some(self.start.elapsed() >= scaled)
+            Some(self.start.elapsed() >= scaled && !self.is_pondering())
         };
         self.stop.load(Ordering::Relaxed)
             || self.nodes >= self.node_limit

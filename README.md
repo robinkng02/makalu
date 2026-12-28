@@ -40,6 +40,7 @@ Makalu has no board of its own. Add the file as a UCI engine to a chess program 
 | `Hash` | 16 | Memory for the transposition table in MB; more helps in longer games |
 | `Threads` | 1 | Search threads, at most one per processor core |
 | `Move Overhead` | 10 | Time in ms kept back per move; raise it for online play |
+| `Contempt` | 0 | How much a draw counts against Makalu, in centipawns |
 | `UCI_Chess960` | false | Chess960 castling |
 
 In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate the position) and `go perft <depth>`.

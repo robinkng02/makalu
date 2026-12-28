@@ -20,6 +20,7 @@ const NAME: &str = concat!("Makalu ", env!("CARGO_PKG_VERSION"));
 const AUTHOR: &str = "Robin";
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
+const MAX_CONTEMPT: i32 = 100;
 const MAX_THREADS: usize = 512;
 
 struct SearchThread {
@@ -33,6 +34,7 @@ pub struct Uci<W: Write + Send + 'static> {
     history: Vec<u64>,
     chess960: bool,
     move_overhead: Duration,
+    contempt: i32,
     tt: Arc<TranspositionTable>,
     /// Only ever locked by the one search running at a time.
     /// One per search thread.
@@ -63,6 +65,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             history: Vec::new(),
             chess960: false,
             move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS),
+            contempt: 0,
             tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
             memories: Arc::default(),
             threads: 1,
@@ -165,6 +168,9 @@ impl<W: Write + Send + 'static> Uci<W> {
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
         ))?;
         self.send(format_args!(
+            "option name Contempt type spin default 0 min -{MAX_CONTEMPT} max {MAX_CONTEMPT}"
+        ))?;
+        self.send(format_args!(
             "option name UCI_Chess960 type check default false"
         ))?;
         #[cfg(feature = "tune")]
@@ -212,6 +218,12 @@ impl<W: Write + Send + 'static> Uci<W> {
                 .filter(|ms| *ms <= MAX_MOVE_OVERHEAD_MS)
                 .ok_or_else(|| format!("invalid value '{value}' for Move Overhead"))?;
             self.move_overhead = Duration::from_millis(ms);
+        } else if name.eq_ignore_ascii_case("Contempt") {
+            self.contempt = value
+                .parse()
+                .ok()
+                .filter(|cp: &i32| (-MAX_CONTEMPT..=MAX_CONTEMPT).contains(cp))
+                .ok_or_else(|| format!("invalid value '{value}' for Contempt"))?;
         } else if !set_parameter(name, value)? {
             return Err(format!("unknown option '{name}'"));
         }
@@ -258,6 +270,7 @@ impl<W: Write + Send + 'static> Uci<W> {
 
         let mut limits = SearchLimits {
             move_overhead: self.move_overhead,
+            contempt: self.contempt,
             ..Default::default()
         };
         let mut tokens = args.split_whitespace();

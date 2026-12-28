@@ -17,6 +17,9 @@ pub struct SearchLimits {
     pub infinite: bool,
     /// Safety margin for communication and process latency.
     pub move_overhead: Duration,
+    /// How much worse than equal a draw counts for the side to move at the
+    /// root, in centipawns. Zero searches draws as equal.
+    pub contempt: i32,
 }
 
 /// Time budget relative to the search start.

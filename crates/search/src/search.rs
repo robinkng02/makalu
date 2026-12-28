@@ -216,7 +216,10 @@ pub fn search(
             thread::Builder::new()
                 .stack_size(STACK_SIZE)
                 .spawn_scoped(scope, move || {
-                    let limits = SearchLimits::default();
+                    let limits = SearchLimits {
+                        contempt: limits.contempt,
+                        ..Default::default()
+                    };
                     iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
                 })
                 .expect("the system can start a thread");
@@ -246,6 +249,7 @@ fn iterate(
 ) -> SearchResult {
     let mut searcher = Searcher {
         stop,
+        contempt: limits.contempt,
         shared_nodes: is_helper.then_some(helper_nodes),
         tt,
         node_limit: limits.nodes.unwrap_or(u64::MAX),
@@ -338,6 +342,7 @@ fn iterate(
 
 struct Searcher<'a> {
     stop: &'a AtomicBool,
+    contempt: Score,
     /// Where a helper thread counts its nodes.
     shared_nodes: Option<&'a AtomicU64>,
     tt: &'a TranspositionTable,
@@ -509,7 +514,7 @@ impl Searcher<'_> {
         // move of the main search must still be scored as a draw.
         if self.is_repetition(pos) {
             self.pv.clear(ply);
-            return DRAW;
+            return self.draw_score(ply);
         }
         // Check extension: forcing lines are resolved instead of being cut
         // at the horizon. Bounded by MAX_PLY and repetition detection.
@@ -701,12 +706,16 @@ impl Searcher<'_> {
         if first.is_none() {
             generate_all(pos, &mut moves);
             if moves.is_empty() {
-                return if in_check { mated_in(ply) } else { DRAW };
+                return if in_check {
+                    mated_in(ply)
+                } else {
+                    self.draw_score(ply)
+                };
             }
         }
         // Checked after mate detection: checkmate on the 100th ply still counts.
         if pos.halfmove_clock() >= 100 {
-            return DRAW;
+            return self.draw_score(ply);
         }
 
         let original_alpha = alpha;
@@ -946,6 +955,15 @@ impl Searcher<'_> {
         }
         self.hash_stack.pop();
         found
+    }
+
+    /// A draw from the view of the side to move at `ply`.
+    fn draw_score(&self, ply: usize) -> Score {
+        if ply.is_multiple_of(2) {
+            DRAW - self.contempt
+        } else {
+            DRAW + self.contempt
+        }
     }
 
     /// Network evaluation, corrected by what the search has learned.

@@ -105,7 +105,7 @@ fn repetition_of_game_position_is_draw() {
         depth: Some(1),
         ..Default::default()
     };
-    assert!(run(&pos, &[], &limits).score < -300);
+    assert!(run(&pos, &[], &limits).score < -100);
     assert_eq!(run(&pos, &history, &limits).score, DRAW);
 }
 

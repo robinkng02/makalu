@@ -1026,6 +1026,24 @@ impl Searcher<'_> {
             return self.evaluator.evaluate(pos, ply);
         }
 
+        // Every stored result was searched at least as deep as this one.
+        let mut tt_move = Move::NULL;
+        let mut keep_entry = false;
+        if let Some(entry) = self.tt.probe(pos.hash(), ply) {
+            tt_move = entry.mv;
+            let cutoff = match entry.bound {
+                Bound::Exact => true,
+                Bound::Lower => entry.score >= beta,
+                Bound::Upper => entry.score <= alpha,
+            };
+            // On the principal variation a cutoff would shorten the line.
+            if cutoff && beta - alpha == 1 {
+                return entry.score;
+            }
+            keep_entry = entry.depth > 0;
+        }
+
+        let original_alpha = alpha;
         let in_check = pos.in_check();
         let mut moves = MoveList::new();
         let mut best;
@@ -1039,6 +1057,10 @@ impl Searcher<'_> {
         } else {
             best = self.static_eval(pos, ply);
             if best >= beta {
+                if !keep_entry {
+                    self.tt
+                        .store(pos.hash(), Move::NULL, best, 0, Bound::Lower, ply);
+                }
                 return best;
             }
             alpha = alpha.max(best);
@@ -1051,13 +1073,15 @@ impl Searcher<'_> {
             pos,
             &mut moves,
             &mut keys,
-            Move::NULL,
+            tt_move,
             &NO_KILLERS,
             self.history,
             &Context::NONE,
         )
         .skip_losing_captures(!in_check);
+        let mut best_move = Move::NULL;
         for mv in picker.by_ref() {
+            self.tt.prefetch(pos.likely_hash_after(mv));
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -1069,11 +1093,22 @@ impl Searcher<'_> {
                 best = score;
                 if score > alpha {
                     alpha = score;
+                    best_move = mv;
                     if alpha >= beta {
                         break;
                     }
                 }
             }
+        }
+        if !self.aborted && !keep_entry {
+            let bound = if best >= beta {
+                Bound::Lower
+            } else if best > original_alpha {
+                Bound::Exact
+            } else {
+                Bound::Upper
+            };
+            self.tt.store(pos.hash(), best_move, best, 0, bound, ply);
         }
         best
     }

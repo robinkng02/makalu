@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chess_core::movegen::{generate_all, generate_noisy};
+use chess_core::movegen::{generate_all, generate_noisy, is_legal};
 use chess_core::{Move, MoveList, PieceType, Position};
 
 use crate::correction::Correction;
@@ -682,10 +682,15 @@ impl Searcher<'_> {
             }
         }
 
+        // The stored best move often causes a cutoff, so it is searched before
+        // the other moves are even generated.
         let mut moves = MoveList::new();
-        generate_all(pos, &mut moves);
-        if moves.is_empty() {
-            return if in_check { mated_in(ply) } else { DRAW };
+        let first = (tt_move != excluded && is_legal(pos, tt_move)).then_some(tt_move);
+        if first.is_none() {
+            generate_all(pos, &mut moves);
+            if moves.is_empty() {
+                return if in_check { mated_in(ply) } else { DRAW };
+            }
         }
         // Checked after mate detection: checkmate on the 100th ply still counts.
         if pos.halfmove_clock() >= 100 {
@@ -709,16 +714,36 @@ impl Searcher<'_> {
             ],
             threats: threats(pos),
         };
-        let mut picker = MovePicker::new(
-            pos,
-            &mut moves,
-            tt_move,
-            &self.killers[ply],
-            self.history,
-            &context,
-        );
+        let mut unsorted = Some(&mut moves);
+        let mut picker = None;
         let mut picked = 0;
-        while let Some(mv) = picker.next() {
+        loop {
+            let next = if picked == 0 && first.is_some() {
+                first
+            } else {
+                picker
+                    .get_or_insert_with(|| {
+                        let moves = unsorted.take().expect("the picker is made once");
+                        if first.is_some() {
+                            generate_all(pos, moves);
+                        }
+                        let mut picker = MovePicker::new(
+                            pos,
+                            moves,
+                            tt_move,
+                            &self.killers[ply],
+                            self.history,
+                            &context,
+                        );
+                        if first.is_some() {
+                            // It comes first again, but has been searched.
+                            picker.next();
+                        }
+                        picker
+                    })
+                    .next()
+            };
+            let Some(mv) = next else { break };
             if mv == excluded {
                 continue;
             }
@@ -734,7 +759,9 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && quiets_tried.len() >= lmp_threshold(depth)
             {
-                picker.skip_quiets();
+                if let Some(picker) = &mut picker {
+                    picker.skip_quiets();
+                }
                 continue;
             }
             // Futility pruning: near the horizon, a quiet move cannot lift a
@@ -746,7 +773,9 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && static_eval + params::fp_base() + params::fp_margin() * depth <= alpha
             {
-                picker.skip_quiets();
+                if let Some(picker) = &mut picker {
+                    picker.skip_quiets();
+                }
                 continue;
             }
             // Near the horizon, moves that lose too much material in the

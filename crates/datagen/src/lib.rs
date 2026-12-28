@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use chess_core::Position;
 use search::TranspositionTable;
 
 pub use rescore::rescore;
@@ -42,8 +43,9 @@ struct Output<W> {
 }
 
 /// Plays games on all threads and writes their positions to the new file
-/// `path`. Games are written whole, so an interrupted run stays usable.
-pub fn generate(path: &Path, config: &Config) -> io::Result<()> {
+/// `path`. They start near one of `openings`, which must not all be decided, or
+/// near the start position if there are none. Games are written whole, so an interrupted run stays usable.
+pub fn generate(path: &Path, config: &Config, openings: &[Position]) -> io::Result<()> {
     // Hours of data must not be overwritten by accident.
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let start = Instant::now();
@@ -63,7 +65,7 @@ pub fn generate(path: &Path, config: &Config) -> io::Result<()> {
                 std::thread::Builder::new()
                     .stack_size(search::STACK_SIZE)
                     .spawn_scoped(scope, || {
-                        worker(config, first_game, &next_game, &output, start)
+                        worker(config, openings, first_game, &next_game, &output, start)
                     })
                     .expect("the system can start a thread")
             })
@@ -81,6 +83,7 @@ pub fn generate(path: &Path, config: &Config) -> io::Result<()> {
 
 fn worker<W: Write>(
     config: &Config,
+    openings: &[Position],
     first_game: u64,
     next_game: &AtomicU64,
     output: &Mutex<Output<W>>,
@@ -89,7 +92,7 @@ fn worker<W: Write>(
     let tt = TranspositionTable::new(HASH_MB_PER_THREAD);
     loop {
         let game = first_game.wrapping_add(next_game.fetch_add(1, Ordering::Relaxed));
-        let records = play_game(game, config.nodes, &tt);
+        let records = play_game(game, config.nodes, openings, &tt);
 
         let mut output = output.lock().expect("no worker panicked");
         if output.positions >= config.positions {

@@ -15,9 +15,9 @@ A strong UCI chess engine written in Rust, with a neural network trained only on
 
 Makalu is named after the pyramid-shaped mountain in the Himalayas, the fifth highest in the world. It plays standard chess and Chess960.
 
-**Strength:** about 3530 Elo on the CCRL Blitz scale (version 0.6.0, one thread). This is our own estimate from 2,016 games (2 min + 1 s per move, adjusted to CCRL's reference computer) against ten engines rated between 3525 and 3649 there, with an uncertainty of about ±20; Makalu has no official rating yet.
+**Strength:** about 3570 Elo on the CCRL Blitz scale (version 0.7.0, one thread). This is our own estimate from 300 games (2 min + 1 s per move, adjusted to CCRL's reference computer) against ten engines rated between 3525 and 3649 there, with an uncertainty of about ±30; Makalu has no official rating yet.
 
-Version 0.7.0 is stronger: a build shortly before it beat 0.6.0 by about 78 Elo (±12) in 1,000 direct games at 8 s + 0.08 s per move. Games between two versions of the same engine exaggerate differences, so expect less against other engines; that has not been measured yet.
+Version 0.6.0 reached about 3530 (±20) against the same engines in 2,016 games.
 
 ## Installation
 

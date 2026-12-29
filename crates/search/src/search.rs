@@ -3,6 +3,7 @@
 //! Every enhancement is added separately and must prove its value in an
 //! SPRT test.
 
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -119,11 +120,14 @@ impl Reductions {
     fn new() -> Reductions {
         let base = f64::from(params::lmr_base());
         let divisor = f64::from(params::lmr_divisor()) / 100.0;
+        // Logarithms are slow, and short searches come in great numbers.
+        static LOGS: LazyLock<[f64; 64]> =
+            LazyLock::new(|| std::array::from_fn(|i| (i as f64).ln()));
+        let logs = &*LOGS;
         let mut table = [[0; 64]; 64];
         for (depth, row) in table.iter_mut().enumerate().skip(1) {
             for (index, entry) in row.iter_mut().enumerate().skip(1) {
-                let logs = (depth as f64).ln() * (index as f64).ln();
-                *entry = (base + 100.0 * logs / divisor) as i16;
+                *entry = (base + 100.0 * (logs[depth] * logs[index]) / divisor) as i16;
             }
         }
         Reductions(table)
@@ -164,6 +168,9 @@ fn has_non_pawn_material(pos: &Position) -> bool {
 pub struct Memory {
     history: History,
     correction: Correction,
+    /// Nothing it keeps changes a result, but to allocate it for every search
+    /// would take a noticeable part of a short one.
+    evaluator: Evaluator,
 }
 
 impl Memory {
@@ -171,6 +178,7 @@ impl Memory {
         Memory {
             history: History::new(),
             correction: Correction::new(),
+            evaluator: Evaluator::new(),
         }
     }
 
@@ -277,7 +285,7 @@ fn iterate(
         null_move_from: 0,
         root_depth: 0,
         reductions: Reductions::new(),
-        evaluator: Evaluator::new(),
+        evaluator: &mut memory.evaluator,
     };
     searcher.hash_stack.extend_from_slice(history);
 
@@ -387,7 +395,7 @@ struct Searcher<'a> {
     /// Depth of the current iteration.
     root_depth: usize,
     reductions: Reductions,
-    evaluator: Evaluator,
+    evaluator: &'a mut Evaluator,
 }
 
 impl Searcher<'_> {

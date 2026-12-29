@@ -42,6 +42,7 @@ Makalu has no board of its own. Add the file as a UCI engine to a chess program 
 |---|---|---|
 | `Hash` | 16 | Memory for the transposition table in MB; more helps in longer games |
 | `Threads` | 1 | Search threads, at most one per processor core |
+| `MultiPV` | 1 | How many of the best moves to show with a score and a line; for analysis, costs strength in games |
 | `Ponder` | false | Tells the GUI that Makalu can think on the opponent's time |
 | `Move Overhead` | 10 | Time in ms kept back per move; raise it for online play |
 | `Contempt` | 0 | How much a draw counts against Makalu, in centipawns |

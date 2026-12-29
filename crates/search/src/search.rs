@@ -3,6 +3,7 @@
 //! Every enhancement is added separately and must prove its value in an
 //! SPRT test.
 
+use std::cmp::Reverse;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -23,10 +24,12 @@ use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
 
-/// Progress report after each completed iteration.
+/// Progress report after each completed iteration, one for each line.
 #[derive(Debug)]
 pub struct SearchInfo<'a> {
     pub depth: u32,
+    /// Rank of the line from 1 on, if several were asked for.
+    pub rank: Option<usize>,
     pub seldepth: usize,
     pub score: Score,
     pub nodes: u64,
@@ -194,6 +197,12 @@ impl Default for Memory {
     }
 }
 
+/// One of the best root moves with its score.
+struct Line {
+    pv: Vec<Move>,
+    score: Score,
+}
+
 /// How often (in nodes) the clock and stop flag are polled.
 const POLL_INTERVAL: u64 = 1024;
 
@@ -231,6 +240,8 @@ pub fn search(
                 .spawn_scoped(scope, move || {
                     let limits = SearchLimits {
                         contempt: limits.contempt,
+                        search_moves: limits.search_moves.clone(),
+                        multi_pv: limits.multi_pv,
                         ..Default::default()
                     };
                     iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
@@ -284,13 +295,17 @@ fn iterate(
         excluded: [Move::NULL; MAX_PLY],
         null_move_from: 0,
         root_depth: 0,
+        legal_root_moves: 0,
         reductions: Reductions::new(),
         evaluator: &mut memory.evaluator,
     };
     searcher.hash_stack.extend_from_slice(history);
 
-    let mut root_moves = MoveList::new();
-    generate_all(pos, &mut root_moves);
+    let mut legal_moves = MoveList::new();
+    generate_all(pos, &mut legal_moves);
+    searcher.legal_root_moves = legal_moves.len();
+    let wanted = |mv: &Move| limits.search_moves.is_empty() || limits.search_moves.contains(mv);
+    let mut root_moves: Vec<Move> = legal_moves.iter().copied().filter(wanted).collect();
     let mut result = SearchResult {
         best_move: root_moves.first().copied().unwrap_or(Move::NULL),
         score: if root_moves.is_empty() && pos.in_check() {
@@ -306,8 +321,12 @@ fn iterate(
         return result;
     }
     // Initial root order; afterwards the previous best move leads each iteration.
-    root_moves.sort_by_key(|&mv| std::cmp::Reverse(score_move(pos, mv)));
+    root_moves.sort_by_key(|&mv| Reverse(score_move(pos, mv)));
 
+    let line_count = limits.multi_pv.clamp(1, root_moves.len());
+    // The best lines of the last iteration, best first. Their moves lead the
+    // root moves in the same order.
+    let mut lines: Vec<Line> = Vec::new();
     let max_depth = limits
         .depth
         .unwrap_or(MAX_PLY as u32 - 1)
@@ -318,34 +337,64 @@ fn iterate(
         move_to_front(&mut root_moves, result.best_move);
         searcher.seldepth = 0;
         searcher.root_depth = depth as usize;
-        let score = searcher.aspiration(pos, &mut root_moves, depth as i32, result.score);
-        // The first move is the previous best or the last to exceed a window,
-        // so whatever an unfinished search preferred to it is at least as
-        // good. Without such a move there is no new score either.
-        let (pv, score) = match searcher.pv.line(0) {
-            [] => (&root_moves[..1], result.score),
-            line => (line, score),
-        };
-        let best_move = pv[0];
-        if searcher.aborted && best_move == result.best_move {
-            break;
+        let previous = std::mem::take(&mut lines);
+        let mut finished = depth;
+        for index in 0..line_count {
+            let moves = &mut root_moves[index..];
+            let expected = previous.get(index).map_or(result.score, |line| line.score);
+            let best_move_share = searcher.best_move_share;
+            let score = searcher.aspiration(pos, moves, depth as i32, expected);
+            // The first move is the previous best or the last to exceed a
+            // window, so whatever an unfinished search preferred to it is at
+            // least as good. Without such a move there is no new score either.
+            let (pv, score) = match searcher.pv.line(0) {
+                [] => (&moves[..1], expected),
+                pv => (pv, score),
+            };
+            if searcher.aborted && (index > 0 || pv[0] == result.best_move) {
+                break;
+            }
+            if index == 0 {
+                finished -= u32::from(searcher.aborted);
+            } else {
+                // How long to think depends on the best move alone.
+                searcher.best_move_share = best_move_share;
+            }
+            let pv = pv.to_vec();
+            // Leaves the move out of the search for the next line.
+            move_to_front(moves, pv[0]);
+            lines.push(Line { pv, score });
+            if searcher.aborted {
+                break;
+            }
         }
+        // A later line can still turn out better.
+        lines.sort_by_key(|line| Reverse(line.score));
+        for (mv, line) in root_moves.iter_mut().zip(&lines) {
+            *mv = line.pv[0];
+        }
+        let Some(best) = lines.first() else {
+            break;
+        };
         result = SearchResult {
-            best_move,
-            score,
-            reply: pv.get(1).copied(),
-            depth: depth - u32::from(searcher.aborted),
+            best_move: best.pv[0],
+            score: best.score,
+            reply: best.pv.get(1).copied(),
+            depth: finished,
             nodes: searcher.nodes,
         };
-        report(&SearchInfo {
-            depth,
-            seldepth: searcher.seldepth,
-            score,
-            nodes: searcher.nodes + helper_nodes.load(Ordering::Relaxed),
-            elapsed: searcher.start.elapsed(),
-            hashfull: tt.hashfull(),
-            pv,
-        });
+        for (i, line) in lines.iter().enumerate() {
+            report(&SearchInfo {
+                depth,
+                rank: (line_count > 1).then_some(i + 1),
+                seldepth: searcher.seldepth,
+                score: line.score,
+                nodes: searcher.nodes + helper_nodes.load(Ordering::Relaxed),
+                elapsed: searcher.start.elapsed(),
+                hashfull: tt.hashfull(),
+                pv: &line.pv,
+            });
+        }
         if searcher.aborted {
             break;
         }
@@ -394,6 +443,8 @@ struct Searcher<'a> {
     null_move_from: usize,
     /// Depth of the current iteration.
     root_depth: usize,
+    /// How many moves the root position has, searched or not.
+    legal_root_moves: usize,
     reductions: Reductions,
     evaluator: &'a mut Evaluator,
 }
@@ -473,7 +524,9 @@ impl Searcher<'_> {
         let total = (self.nodes - first_node).max(1);
         self.best_move_share = best_move_nodes as f64 / total as f64;
         self.hash_stack.pop();
+        // Without some of its moves the position looks worse than it is.
         if !self.aborted
+            && moves.len() == self.legal_root_moves
             && let Some(&best_move) = self.pv.line(0).first()
         {
             let bound = if best >= beta {

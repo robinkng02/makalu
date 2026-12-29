@@ -31,7 +31,7 @@ from torch import Tensor, nn
 
 RECORD_SIZE = 32
 INPUTS = 768
-MAGIC = b"KNNUE003"
+MAGIC = b"KNNUE008"
 # Output b evaluates positions with 4b+1 to 4b+4 pieces.
 BUCKETS = 8
 
@@ -39,9 +39,10 @@ BUCKETS = 8
 # Fits the self-play data (+100 cp scores 62 %, +300 cp scores 81 %).
 SCALE = 200
 # Quantisation factors of the first layer and of the output weights.
-QA = 255
-QB = 64
-# Keeps a clamped activation times an output weight within 16 bits.
+QA = 64
+QB = 256
+# Keeps the weights of the first layer within 8 bits, and a clamped activation
+# times an output weight within 16.
 MAX_WEIGHT = 1.98
 
 
@@ -124,7 +125,7 @@ def quantise(net: Network) -> dict[str, np.ndarray]:
         return values.astype(dtype)
 
     return {
-        "feature_weights": q(net.features.weight.T, QA, np.int16),  # [768][hidden]
+        "feature_weights": q(net.features.weight.T, QA, np.int8),  # [768][hidden]
         "feature_biases": q(net.features.bias, QA, np.int16),
         "output_weights": q(net.output.weight, QB, np.int16),  # [bucket][own half, other half]
         "output_bias": q(net.output.bias, QA * QB, np.int32),
@@ -134,7 +135,7 @@ def quantise(net: Network) -> dict[str, np.ndarray]:
 def quantised_eval(weights: dict[str, np.ndarray], own: np.ndarray, other: np.ndarray) -> np.ndarray:
     """Integer reference of the engine's inference, in centipawns."""
     halves = [
-        x.astype(np.int64) @ weights["feature_weights"] + weights["feature_biases"]
+        x.astype(np.int64) @ weights["feature_weights"].astype(np.int64) + weights["feature_biases"]
         for x in (own, other)
     ]
     assert max(np.abs(h).max() for h in halves) < 1 << 15, "accumulator overflow"

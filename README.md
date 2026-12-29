@@ -9,7 +9,7 @@ A strong UCI chess engine written in Rust, with a neural network trained only on
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
-[Download](../../releases) · [Usage](#usage) · [How it works](#how-it-works) · [Development](#development)
+[Download](../../releases/latest) · [Usage](#usage) · [How it works](#how-it-works) · [Development](#development)
 
 </div>
 
@@ -21,7 +21,7 @@ Version 0.6.0 reached about 3530 (±20) against the same engines in 2,016 games.
 
 ## Installation
 
-Download the file for your system from the [releases](../../releases):
+Download the file for your system from the [latest release](../../releases/latest):
 
 | System | File |
 |---|---|
@@ -47,6 +47,8 @@ Makalu has no board of its own. Add the file as a UCI engine to a chess program 
 | `Contempt` | 0 | How much a draw counts against Makalu, in centipawns |
 | `UCI_Chess960` | false | Chess960 castling |
 
+Makalu has no opening book of its own and does not use endgame tablebases.
+
 In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate the position) and `go perft <depth>`.
 
 ## How it works
@@ -55,6 +57,8 @@ In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate th
 - **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 768) × 2 → 8, embedded in the program.
 - **Training data:** only positions from games Makalu played against itself, scored by its own search. No games or evaluations of other engines are used.
 - **Testing:** changes that affect playing strength go through a statistical test (SPRT) over up to several thousand games, and most are kept only if they pass. The results, including the few accepted without a clear one, are in the commit messages.
+
+The code was written with Claude (AI) under the author's direction.
 
 ## Building
 

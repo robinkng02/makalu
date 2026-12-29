@@ -202,10 +202,22 @@ impl View {
 }
 
 /// First-layer output for both colours, with the pieces it was built from.
+///
+/// The halves start at a cache line, or else many registers read from them
+/// would lie across two lines.
 #[derive(Clone)]
+#[repr(C, align(64))]
 struct Accumulator {
     halves: [Half; 2],
     views: [View; 2],
+    pieces: Pieces,
+}
+
+/// One half of an [`Accumulator`] on its own.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Crossing {
+    half: Half,
     pieces: Pieces,
 }
 
@@ -337,7 +349,7 @@ pub struct Evaluator {
     stack: Box<[Accumulator]>,
     /// By colour and half of the board its king is on: the accumulator after
     /// the last crossing to it. Closer to the next one than an empty board.
-    crossings: Box<[[(Half, Pieces); 2]; 2]>,
+    crossings: Box<[[Crossing; 2]; 2]>,
 }
 
 impl Evaluator {
@@ -348,10 +360,14 @@ impl Evaluator {
             views: Color::ALL.map(|color| View { color, flip: 0 }),
             pieces: Pieces::NONE,
         };
+        let crossing = Crossing {
+            half: net.feature_biases,
+            pieces: Pieces::NONE,
+        };
         Evaluator {
             net,
             stack: vec![empty; MAX_PLY].into_boxed_slice(),
-            crossings: Box::new([[(net.feature_biases, Pieces::NONE); 2]; 2]),
+            crossings: Box::new([[crossing; 2]; 2]),
         }
     }
 
@@ -395,11 +411,11 @@ impl Evaluator {
         let changes = Changes::between(&self.stack[base].pieces, &pieces);
         for (i, view) in views.into_iter().enumerate() {
             if view != self.stack[base].views[i] {
-                let (half, known) = &mut self.crossings[i][usize::from(view.flip & 1)];
-                let changes = Changes::between(known, &pieces);
+                let last = &mut self.crossings[i][usize::from(view.flip & 1)];
+                let changes = Changes::between(&last.pieces, &pieces);
                 let target = &mut self.stack[ply].halves[i];
-                apply(self.net, view, half, &changes, target);
-                (*half, *known) = (*target, pieces);
+                apply(self.net, view, &last.half, &changes, target);
+                (last.half, last.pieces) = (*target, pieces);
             } else if base == ply {
                 // Rare enough (siblings) that a copy of the old values is fine.
                 let old = self.stack[ply].halves[i];

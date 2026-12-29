@@ -92,7 +92,7 @@ fn quiescence_sees_recapture() {
 fn repetition_of_game_position_is_draw() {
     // White is a queen down; returning to a position from the game history
     // must be scored as a draw.
-    let start = Position::from_fen("6k1/8/8/8/8/8/q7/6K1 w - - 10 40").unwrap();
+    let start = Position::from_fen("6k1/5ppp/8/8/8/8/q4PPP/6K1 w - - 10 40").unwrap();
     let mut pos = start;
     let mut history = Vec::new();
     for text in ["g1h1", "a2b2", "h1g1", "b2a2"] {

@@ -183,7 +183,7 @@ def main() -> None:
     )
     parser.add_argument("name", type=Path, help="output path without extension")
     parser.add_argument("data", type=Path, nargs="+")
-    parser.add_argument("--hidden", type=int, default=768)
+    parser.add_argument("--hidden", type=int, default=1024)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch", type=int, default=16_384)
     parser.add_argument("--lr", type=float, default=1e-3)

@@ -85,7 +85,7 @@ pub(crate) fn continuation(piece: Piece, to: Square) -> usize {
     piece_square(piece, to) * PIECE_SQUARES
 }
 
-fn piece_square(piece: Piece, to: Square) -> usize {
+pub(crate) fn piece_square(piece: Piece, to: Square) -> usize {
     piece.index() * 64 + to.index()
 }
 

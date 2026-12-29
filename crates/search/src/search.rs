@@ -20,6 +20,7 @@ use crate::ordering::{
     is_quiet, moved_piece, push_killer, score_move, threats,
 };
 use crate::params;
+use crate::prediction::{self, Prediction, arrival};
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
@@ -103,6 +104,11 @@ const SINGULAR_TT_MARGIN: i32 = 3;
 const SINGULAR_MARGIN: Score = 2;
 const SINGULAR_DOUBLE_MARGIN: Score = 20;
 
+/// Predicted evaluations: how many times its usual error a prediction is
+/// lowered, and the fewest pieces on the board.
+const PREDICTION_CAUTION: i32 = 4;
+const PREDICTION_MIN_PIECES: u32 = 8;
+
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
 fn lmp_threshold(depth: i32) -> usize {
@@ -174,6 +180,7 @@ pub struct Memory {
     /// Nothing it keeps changes a result, but to allocate it for every search
     /// would take a noticeable part of a short one.
     evaluator: Evaluator,
+    prediction: Prediction,
 }
 
 impl Memory {
@@ -182,6 +189,7 @@ impl Memory {
             history: History::new(),
             correction: Correction::new(),
             evaluator: Evaluator::new(),
+            prediction: Prediction::new(),
         }
     }
 
@@ -289,6 +297,8 @@ fn iterate(
         killers: [[Move::NULL; 2]; MAX_PLY],
         history: &mut memory.history,
         correction: &mut memory.correction,
+        prediction: &mut memory.prediction,
+        arrivals: [prediction::NULL; MAX_PLY],
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
         evals: [NO_EVAL; MAX_PLY],
@@ -428,6 +438,9 @@ struct Searcher<'a> {
     killers: [Killers; MAX_PLY],
     history: &'a mut History,
     correction: &'a mut Correction,
+    prediction: &'a mut Prediction,
+    /// Entry of the move played at each ply for the prediction.
+    arrivals: [usize; MAX_PLY],
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
@@ -501,6 +514,7 @@ impl Searcher<'_> {
         let mut best = -INFINITY;
         self.hash_stack.push(pos.hash());
         for (i, &mv) in moves.iter().enumerate() {
+            self.arrivals[0] = arrival(pos, mv);
             self.played_conts[0] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -639,6 +653,15 @@ impl Searcher<'_> {
         }
 
         let pv_node = beta - alpha > 1;
+        let rfp = !pv_node
+            && !in_check
+            && excluded.is_null()
+            && depth <= RFP_MAX_DEPTH
+            && beta.abs() < MATE_BOUND;
+        let rfp_beta = beta + params::rfp_margin() * depth;
+        if rfp && let Some(eval) = self.surely_reaches(pos, ply, rfp_beta) {
+            return eval;
+        }
         let static_eval = if in_check {
             NO_EVAL
         } else {
@@ -653,13 +676,7 @@ impl Searcher<'_> {
 
         // Reverse futility pruning: near the horizon, a position this far
         // above beta is not going to drop below it.
-        if !pv_node
-            && !in_check
-            && excluded.is_null()
-            && depth <= RFP_MAX_DEPTH
-            && beta.abs() < MATE_BOUND
-            && static_eval - params::rfp_margin() * depth >= beta
-        {
+        if rfp && static_eval >= rfp_beta {
             return static_eval;
         }
 
@@ -695,6 +712,7 @@ impl Searcher<'_> {
             child.make_null_move();
             self.played[ply] = Move::NULL;
             self.played_conts[ply] = None;
+            self.arrivals[ply] = prediction::NULL;
             self.hash_stack.push(pos.hash());
             let score = -self.negamax(
                 &child,
@@ -911,6 +929,7 @@ impl Searcher<'_> {
                 continue;
             }
             self.tt.prefetch(pos.likely_hash_after(mv));
+            self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -1029,6 +1048,7 @@ impl Searcher<'_> {
                 continue;
             }
             self.played[ply] = mv;
+            self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -1063,7 +1083,25 @@ impl Searcher<'_> {
     /// Network evaluation, corrected by what the search has learned.
     fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
         let eval = scaled(pos, self.evaluator.evaluate(pos, ply));
-        self.correction.apply(pos, self.last_moves(ply), eval)
+        let eval = self.correction.apply(pos, self.last_moves(ply), eval);
+        if ply > 0 && self.evals[ply - 1] != NO_EVAL {
+            let arrival = self.arrivals[ply - 1];
+            self.prediction.learn(arrival, self.evals[ply - 1], eval);
+        }
+        eval
+    }
+
+    /// A cautious prediction of the static evaluation, if it is at least
+    /// `bound`. Saves the network where it could not change the decision.
+    #[inline(always)]
+    fn surely_reaches(&self, pos: &Position, ply: usize, bound: Score) -> Option<Score> {
+        let parent = self.evals[ply.checked_sub(1)?];
+        // Few pieces can turn any advantage into a draw.
+        if parent == NO_EVAL || pos.occupied().count() < PREDICTION_MIN_PIECES {
+            return None;
+        }
+        let eval = (self.prediction).at_least(self.arrivals[ply - 1], parent, PREDICTION_CAUTION);
+        (eval >= bound && eval < MATE_BOUND).then_some(eval)
     }
 
     /// Index of the two moves before `ply`, if both are known.
@@ -1115,8 +1153,13 @@ impl Searcher<'_> {
                 return mated_in(ply);
             }
             best = -INFINITY;
+            self.evals[ply] = NO_EVAL;
         } else {
-            best = self.static_eval(pos, ply);
+            best = match self.surely_reaches(pos, ply, beta) {
+                Some(eval) => eval,
+                None => self.static_eval(pos, ply),
+            };
+            self.evals[ply] = best;
             if best >= beta {
                 if !keep_entry {
                     self.tt
@@ -1143,6 +1186,7 @@ impl Searcher<'_> {
         let mut best_move = Move::NULL;
         for mv in picker.by_ref() {
             self.tt.prefetch(pos.likely_hash_after(mv));
+            self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);

@@ -847,9 +847,11 @@ impl Searcher<'_> {
         let mut unsorted = Some((&mut moves, &mut keys));
         let mut picker = None;
         let mut picked = 0;
+        let mut upcoming = first;
+        let mut quiets_skipped = false;
         loop {
-            let next = if picked == 0 && first.is_some() {
-                first
+            let next = if upcoming.is_some() {
+                upcoming.take()
             } else {
                 picker
                     .get_or_insert_with(|| {
@@ -875,7 +877,7 @@ impl Searcher<'_> {
                     .next()
             };
             let Some(mv) = next else { break };
-            if mv == excluded {
+            if mv == excluded || quiets_skipped && is_quiet(mv) {
                 continue;
             }
             let i = picked;
@@ -890,6 +892,7 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && quiets_tried.len() >= lmp_threshold(depth)
             {
+                quiets_skipped = true;
                 if let Some(picker) = &mut picker {
                     picker.skip_quiets();
                 }
@@ -904,6 +907,7 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && static_eval + params::fp_base() + params::fp_margin() * depth <= alpha
             {
+                quiets_skipped = true;
                 if let Some(picker) = &mut picker {
                     picker.skip_quiets();
                 }
@@ -929,6 +933,16 @@ impl Searcher<'_> {
                 continue;
             }
             self.tt.prefetch(pos.likely_hash_after(mv));
+            // Most late moves are refuted at once, too soon for the entry of
+            // the next one to arrive if it were only requested then.
+            if i > 0
+                && let Some(picker) = &mut picker
+            {
+                upcoming = picker.next();
+                if let Some(next) = upcoming {
+                    self.tt.prefetch(pos.likely_hash_after(next));
+                }
+            }
             self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
@@ -1184,8 +1198,13 @@ impl Searcher<'_> {
         )
         .skip_losing_captures(!in_check);
         let mut best_move = Move::NULL;
-        for mv in picker.by_ref() {
+        let mut upcoming = picker.next();
+        while let Some(mv) = upcoming {
             self.tt.prefetch(pos.likely_hash_after(mv));
+            upcoming = picker.next();
+            if let Some(next) = upcoming {
+                self.tt.prefetch(pos.likely_hash_after(next));
+            }
             self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;

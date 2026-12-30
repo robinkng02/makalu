@@ -1096,8 +1096,10 @@ impl Searcher<'_> {
 
     /// Network evaluation, corrected by what the search has learned.
     fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
+        // The network takes long enough for the corrections to arrive.
+        let places = self.correction.locate(pos, self.last_moves(ply));
         let eval = scaled(pos, self.evaluator.evaluate(pos, ply));
-        let eval = self.correction.apply(pos, self.last_moves(ply), eval);
+        let eval = self.correction.apply(&places, eval);
         if ply > 0 && self.evals[ply - 1] != NO_EVAL {
             let arrival = self.arrivals[ply - 1];
             self.prediction.learn(arrival, self.evals[ply - 1], eval);

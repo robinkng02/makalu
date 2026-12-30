@@ -11,6 +11,7 @@ use chess_core::{Color, PieceType, Position};
 use crate::ordering::PIECE_SQUARES;
 use crate::params;
 use crate::score::{MATE_BOUND, Score};
+use crate::tt::prefetch;
 
 const INDEX_BITS: u32 = 14;
 /// Entries are stored in fractions of a centipawn.
@@ -28,6 +29,13 @@ pub(crate) struct Correction {
     moves: Box<[i16]>,
 }
 
+/// Where the corrections of a position are stored.
+pub(crate) struct Places {
+    side: usize,
+    features: [usize; FEATURES],
+    moves: Option<usize>,
+}
+
 impl Correction {
     pub(crate) fn new() -> Correction {
         Correction {
@@ -36,16 +44,34 @@ impl Correction {
         }
     }
 
-    /// `eval` of `pos` with the learned correction. `moves` is the index of the
-    /// last two moves, if both are known.
-    pub(crate) fn apply(&self, pos: &Position, moves: Option<usize>, eval: Score) -> Score {
+    /// Finds the corrections of `pos` and starts loading them. `moves` is the
+    /// index of the last two moves, if both are known.
+    #[inline(always)]
+    pub(crate) fn locate(&self, pos: &Position, moves: Option<usize>) -> Places {
         let side = pos.side_to_move().index();
-        let by_moves = moves.map_or(0, |index| i32::from(self.moves[index]));
+        let features = indices(pos);
+        for (table, index) in self.features.iter().zip(features) {
+            prefetch(&table[side][index]);
+        }
+        if let Some(index) = moves {
+            prefetch(&self.moves[index]);
+        }
+        Places {
+            side,
+            features,
+            moves,
+        }
+    }
+
+    /// `eval` with the learned corrections at `places`.
+    #[inline(always)]
+    pub(crate) fn apply(&self, places: &Places, eval: Score) -> Score {
+        let by_moves = (places.moves).map_or(0, |index| i32::from(self.moves[index]));
         let by_features: i32 = self
             .features
             .iter()
-            .zip(indices(pos))
-            .map(|(table, index)| i32::from(table[side][index]))
+            .zip(places.features)
+            .map(|(table, index)| i32::from(table[places.side][index]))
             .sum();
         let sum = by_features + by_moves;
         (eval + sum * params::correction_weight() / (100 * GRAIN))
@@ -107,20 +133,24 @@ fn index(boards: &[u64]) -> usize {
 mod tests {
     use super::*;
 
+    fn apply(correction: &Correction, pos: &Position, moves: Option<usize>) -> Score {
+        correction.apply(&correction.locate(pos, moves), 20)
+    }
+
     #[test]
     fn learns_the_error_within_bounds_per_structure_and_side() {
         let pos = Position::startpos();
         let mut correction = Correction::new();
-        assert_eq!(correction.apply(&pos, None, 20), 20);
+        assert_eq!(apply(&correction, &pos, None), 20);
         for _ in 0..1_000 {
             correction.update(&pos, None, 200, 8);
         }
-        let corrected = correction.apply(&pos, None, 20);
+        let corrected = apply(&correction, &pos, None);
         assert!((140..=212).contains(&corrected), "{corrected}");
 
         let mut other = pos;
         other.make_move(pos.parse_uci_move("e2e4", false).unwrap());
-        assert_eq!(correction.apply(&other, None, 20), 20);
+        assert_eq!(apply(&correction, &other, None), 20);
     }
 
     #[test]
@@ -132,7 +162,7 @@ mod tests {
         for _ in 0..1_000 {
             correction.update(&pos, Some(7), 200, 8);
         }
-        assert!(correction.apply(&other, Some(7), 20) > 40);
-        assert_eq!(correction.apply(&other, Some(8), 20), 20);
+        assert!(apply(&correction, &other, Some(7)) > 40);
+        assert_eq!(apply(&correction, &other, Some(8)), 20);
     }
 }

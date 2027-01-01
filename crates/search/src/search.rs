@@ -3,6 +3,8 @@
 //! Every enhancement is added separately and must prove its value in an
 //! SPRT test.
 
+use std::cmp::Reverse;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,14 +20,17 @@ use crate::ordering::{
     is_quiet, moved_piece, push_killer, score_move, threats,
 };
 use crate::params;
+use crate::prediction::{self, Prediction, arrival};
 use crate::score::{DRAW, INFINITY, MATE_BOUND, MAX_PLY, Score, mated_in};
 use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
 
-/// Progress report after each completed iteration.
+/// Progress report after each completed iteration, one for each line.
 #[derive(Debug)]
 pub struct SearchInfo<'a> {
     pub depth: u32,
+    /// Rank of the line from 1 on, if several were asked for.
+    pub rank: Option<usize>,
     pub seldepth: usize,
     pub score: Score,
     pub nodes: u64,
@@ -99,6 +104,11 @@ const SINGULAR_TT_MARGIN: i32 = 3;
 const SINGULAR_MARGIN: Score = 2;
 const SINGULAR_DOUBLE_MARGIN: Score = 20;
 
+/// Predicted evaluations: how many times its usual error a prediction is
+/// lowered, and the fewest pieces on the board.
+const PREDICTION_CAUTION: i32 = 4;
+const PREDICTION_MIN_PIECES: u32 = 8;
+
 /// Late move pruning: maximum depth, and quiet moves searched before giving up.
 const LMP_MAX_DEPTH: i32 = 5;
 fn lmp_threshold(depth: i32) -> usize {
@@ -119,11 +129,14 @@ impl Reductions {
     fn new() -> Reductions {
         let base = f64::from(params::lmr_base());
         let divisor = f64::from(params::lmr_divisor()) / 100.0;
+        // Logarithms are slow, and short searches come in great numbers.
+        static LOGS: LazyLock<[f64; 64]> =
+            LazyLock::new(|| std::array::from_fn(|i| (i as f64).ln()));
+        let logs = &*LOGS;
         let mut table = [[0; 64]; 64];
         for (depth, row) in table.iter_mut().enumerate().skip(1) {
             for (index, entry) in row.iter_mut().enumerate().skip(1) {
-                let logs = (depth as f64).ln() * (index as f64).ln();
-                *entry = (base + 100.0 * logs / divisor) as i16;
+                *entry = (base + 100.0 * (logs[depth] * logs[index]) / divisor) as i16;
             }
         }
         Reductions(table)
@@ -164,6 +177,10 @@ fn has_non_pawn_material(pos: &Position) -> bool {
 pub struct Memory {
     history: History,
     correction: Correction,
+    /// Nothing it keeps changes a result, but to allocate it for every search
+    /// would take a noticeable part of a short one.
+    evaluator: Evaluator,
+    prediction: Prediction,
 }
 
 impl Memory {
@@ -171,6 +188,8 @@ impl Memory {
         Memory {
             history: History::new(),
             correction: Correction::new(),
+            evaluator: Evaluator::new(),
+            prediction: Prediction::new(),
         }
     }
 
@@ -184,6 +203,12 @@ impl Default for Memory {
     fn default() -> Memory {
         Memory::new()
     }
+}
+
+/// One of the best root moves with its score.
+struct Line {
+    pv: Vec<Move>,
+    score: Score,
 }
 
 /// How often (in nodes) the clock and stop flag are polled.
@@ -223,6 +248,8 @@ pub fn search(
                 .spawn_scoped(scope, move || {
                     let limits = SearchLimits {
                         contempt: limits.contempt,
+                        search_moves: limits.search_moves.clone(),
+                        multi_pv: limits.multi_pv,
                         ..Default::default()
                     };
                     iterate(pos, history, &limits, stop, tt, memory, nodes, true, |_| {});
@@ -270,19 +297,25 @@ fn iterate(
         killers: [[Move::NULL; 2]; MAX_PLY],
         history: &mut memory.history,
         correction: &mut memory.correction,
+        prediction: &mut memory.prediction,
+        arrivals: [prediction::NULL; MAX_PLY],
         played: [Move::NULL; MAX_PLY],
         played_conts: [None; MAX_PLY],
         evals: [NO_EVAL; MAX_PLY],
         excluded: [Move::NULL; MAX_PLY],
         null_move_from: 0,
         root_depth: 0,
+        legal_root_moves: 0,
         reductions: Reductions::new(),
-        evaluator: Evaluator::new(),
+        evaluator: &mut memory.evaluator,
     };
     searcher.hash_stack.extend_from_slice(history);
 
-    let mut root_moves = MoveList::new();
-    generate_all(pos, &mut root_moves);
+    let mut legal_moves = MoveList::new();
+    generate_all(pos, &mut legal_moves);
+    searcher.legal_root_moves = legal_moves.len();
+    let wanted = |mv: &Move| limits.search_moves.is_empty() || limits.search_moves.contains(mv);
+    let mut root_moves: Vec<Move> = legal_moves.iter().copied().filter(wanted).collect();
     let mut result = SearchResult {
         best_move: root_moves.first().copied().unwrap_or(Move::NULL),
         score: if root_moves.is_empty() && pos.in_check() {
@@ -298,8 +331,12 @@ fn iterate(
         return result;
     }
     // Initial root order; afterwards the previous best move leads each iteration.
-    root_moves.sort_by_key(|&mv| std::cmp::Reverse(score_move(pos, mv)));
+    root_moves.sort_by_key(|&mv| Reverse(score_move(pos, mv)));
 
+    let line_count = limits.multi_pv.clamp(1, root_moves.len());
+    // The best lines of the last iteration, best first. Their moves lead the
+    // root moves in the same order.
+    let mut lines: Vec<Line> = Vec::new();
     let max_depth = limits
         .depth
         .unwrap_or(MAX_PLY as u32 - 1)
@@ -310,34 +347,64 @@ fn iterate(
         move_to_front(&mut root_moves, result.best_move);
         searcher.seldepth = 0;
         searcher.root_depth = depth as usize;
-        let score = searcher.aspiration(pos, &mut root_moves, depth as i32, result.score);
-        // The first move is the previous best or the last to exceed a window,
-        // so whatever an unfinished search preferred to it is at least as
-        // good. Without such a move there is no new score either.
-        let (pv, score) = match searcher.pv.line(0) {
-            [] => (&root_moves[..1], result.score),
-            line => (line, score),
-        };
-        let best_move = pv[0];
-        if searcher.aborted && best_move == result.best_move {
-            break;
+        let previous = std::mem::take(&mut lines);
+        let mut finished = depth;
+        for index in 0..line_count {
+            let moves = &mut root_moves[index..];
+            let expected = previous.get(index).map_or(result.score, |line| line.score);
+            let best_move_share = searcher.best_move_share;
+            let score = searcher.aspiration(pos, moves, depth as i32, expected);
+            // The first move is the previous best or the last to exceed a
+            // window, so whatever an unfinished search preferred to it is at
+            // least as good. Without such a move there is no new score either.
+            let (pv, score) = match searcher.pv.line(0) {
+                [] => (&moves[..1], expected),
+                pv => (pv, score),
+            };
+            if searcher.aborted && (index > 0 || pv[0] == result.best_move) {
+                break;
+            }
+            if index == 0 {
+                finished -= u32::from(searcher.aborted);
+            } else {
+                // How long to think depends on the best move alone.
+                searcher.best_move_share = best_move_share;
+            }
+            let pv = pv.to_vec();
+            // Leaves the move out of the search for the next line.
+            move_to_front(moves, pv[0]);
+            lines.push(Line { pv, score });
+            if searcher.aborted {
+                break;
+            }
         }
+        // A later line can still turn out better.
+        lines.sort_by_key(|line| Reverse(line.score));
+        for (mv, line) in root_moves.iter_mut().zip(&lines) {
+            *mv = line.pv[0];
+        }
+        let Some(best) = lines.first() else {
+            break;
+        };
         result = SearchResult {
-            best_move,
-            score,
-            reply: pv.get(1).copied(),
-            depth: depth - u32::from(searcher.aborted),
+            best_move: best.pv[0],
+            score: best.score,
+            reply: best.pv.get(1).copied(),
+            depth: finished,
             nodes: searcher.nodes,
         };
-        report(&SearchInfo {
-            depth,
-            seldepth: searcher.seldepth,
-            score,
-            nodes: searcher.nodes + helper_nodes.load(Ordering::Relaxed),
-            elapsed: searcher.start.elapsed(),
-            hashfull: tt.hashfull(),
-            pv,
-        });
+        for (i, line) in lines.iter().enumerate() {
+            report(&SearchInfo {
+                depth,
+                rank: (line_count > 1).then_some(i + 1),
+                seldepth: searcher.seldepth,
+                score: line.score,
+                nodes: searcher.nodes + helper_nodes.load(Ordering::Relaxed),
+                elapsed: searcher.start.elapsed(),
+                hashfull: tt.hashfull(),
+                pv: &line.pv,
+            });
+        }
         if searcher.aborted {
             break;
         }
@@ -371,6 +438,9 @@ struct Searcher<'a> {
     killers: [Killers; MAX_PLY],
     history: &'a mut History,
     correction: &'a mut Correction,
+    prediction: &'a mut Prediction,
+    /// Entry of the move played at each ply for the prediction.
+    arrivals: [usize; MAX_PLY],
     /// Move played at each ply of the current path; `Move::NULL` for a
     /// null move.
     played: [Move; MAX_PLY],
@@ -386,8 +456,10 @@ struct Searcher<'a> {
     null_move_from: usize,
     /// Depth of the current iteration.
     root_depth: usize,
+    /// How many moves the root position has, searched or not.
+    legal_root_moves: usize,
     reductions: Reductions,
-    evaluator: Evaluator,
+    evaluator: &'a mut Evaluator,
 }
 
 impl Searcher<'_> {
@@ -442,6 +514,7 @@ impl Searcher<'_> {
         let mut best = -INFINITY;
         self.hash_stack.push(pos.hash());
         for (i, &mv) in moves.iter().enumerate() {
+            self.arrivals[0] = arrival(pos, mv);
             self.played_conts[0] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -465,7 +538,9 @@ impl Searcher<'_> {
         let total = (self.nodes - first_node).max(1);
         self.best_move_share = best_move_nodes as f64 / total as f64;
         self.hash_stack.pop();
+        // Without some of its moves the position looks worse than it is.
         if !self.aborted
+            && moves.len() == self.legal_root_moves
             && let Some(&best_move) = self.pv.line(0).first()
         {
             let bound = if best >= beta {
@@ -578,6 +653,15 @@ impl Searcher<'_> {
         }
 
         let pv_node = beta - alpha > 1;
+        let rfp = !pv_node
+            && !in_check
+            && excluded.is_null()
+            && depth <= RFP_MAX_DEPTH
+            && beta.abs() < MATE_BOUND;
+        let rfp_beta = beta + params::rfp_margin() * depth;
+        if rfp && let Some(eval) = self.surely_reaches(pos, ply, rfp_beta) {
+            return eval;
+        }
         let static_eval = if in_check {
             NO_EVAL
         } else {
@@ -592,13 +676,7 @@ impl Searcher<'_> {
 
         // Reverse futility pruning: near the horizon, a position this far
         // above beta is not going to drop below it.
-        if !pv_node
-            && !in_check
-            && excluded.is_null()
-            && depth <= RFP_MAX_DEPTH
-            && beta.abs() < MATE_BOUND
-            && static_eval - params::rfp_margin() * depth >= beta
-        {
+        if rfp && static_eval >= rfp_beta {
             return static_eval;
         }
 
@@ -634,6 +712,7 @@ impl Searcher<'_> {
             child.make_null_move();
             self.played[ply] = Move::NULL;
             self.played_conts[ply] = None;
+            self.arrivals[ply] = prediction::NULL;
             self.hash_stack.push(pos.hash());
             let score = -self.negamax(
                 &child,
@@ -768,9 +847,11 @@ impl Searcher<'_> {
         let mut unsorted = Some((&mut moves, &mut keys));
         let mut picker = None;
         let mut picked = 0;
+        let mut upcoming = first;
+        let mut quiets_skipped = false;
         loop {
-            let next = if picked == 0 && first.is_some() {
-                first
+            let next = if upcoming.is_some() {
+                upcoming.take()
             } else {
                 picker
                     .get_or_insert_with(|| {
@@ -796,7 +877,7 @@ impl Searcher<'_> {
                     .next()
             };
             let Some(mv) = next else { break };
-            if mv == excluded {
+            if mv == excluded || quiets_skipped && is_quiet(mv) {
                 continue;
             }
             let i = picked;
@@ -811,6 +892,7 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && quiets_tried.len() >= lmp_threshold(depth)
             {
+                quiets_skipped = true;
                 if let Some(picker) = &mut picker {
                     picker.skip_quiets();
                 }
@@ -825,6 +907,7 @@ impl Searcher<'_> {
                 && is_quiet(mv)
                 && static_eval + params::fp_base() + params::fp_margin() * depth <= alpha
             {
+                quiets_skipped = true;
                 if let Some(picker) = &mut picker {
                     picker.skip_quiets();
                 }
@@ -850,6 +933,17 @@ impl Searcher<'_> {
                 continue;
             }
             self.tt.prefetch(pos.likely_hash_after(mv));
+            // Most late moves are refuted at once, too soon for the entry of
+            // the next one to arrive if it were only requested then.
+            if i > 0
+                && let Some(picker) = &mut picker
+            {
+                upcoming = picker.next();
+                if let Some(next) = upcoming {
+                    self.tt.prefetch(pos.likely_hash_after(next));
+                }
+            }
+            self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -968,6 +1062,7 @@ impl Searcher<'_> {
                 continue;
             }
             self.played[ply] = mv;
+            self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -1001,8 +1096,28 @@ impl Searcher<'_> {
 
     /// Network evaluation, corrected by what the search has learned.
     fn static_eval(&mut self, pos: &Position, ply: usize) -> Score {
+        // The network takes long enough for the corrections to arrive.
+        let places = self.correction.locate(pos, self.last_moves(ply));
         let eval = scaled(pos, self.evaluator.evaluate(pos, ply));
-        self.correction.apply(pos, self.last_moves(ply), eval)
+        let eval = self.correction.apply(&places, eval);
+        if ply > 0 && self.evals[ply - 1] != NO_EVAL {
+            let arrival = self.arrivals[ply - 1];
+            self.prediction.learn(arrival, self.evals[ply - 1], eval);
+        }
+        eval
+    }
+
+    /// A cautious prediction of the static evaluation, if it is at least
+    /// `bound`. Saves the network where it could not change the decision.
+    #[inline(always)]
+    fn surely_reaches(&self, pos: &Position, ply: usize, bound: Score) -> Option<Score> {
+        let parent = self.evals[ply.checked_sub(1)?];
+        // Few pieces can turn any advantage into a draw.
+        if parent == NO_EVAL || pos.occupied().count() < PREDICTION_MIN_PIECES {
+            return None;
+        }
+        let eval = (self.prediction).at_least(self.arrivals[ply - 1], parent, PREDICTION_CAUTION);
+        (eval >= bound && eval < MATE_BOUND).then_some(eval)
     }
 
     /// Index of the two moves before `ply`, if both are known.
@@ -1026,6 +1141,24 @@ impl Searcher<'_> {
             return self.evaluator.evaluate(pos, ply);
         }
 
+        // Every stored result was searched at least as deep as this one.
+        let mut tt_move = Move::NULL;
+        let mut keep_entry = false;
+        if let Some(entry) = self.tt.probe(pos.hash(), ply) {
+            tt_move = entry.mv;
+            let cutoff = match entry.bound {
+                Bound::Exact => true,
+                Bound::Lower => entry.score >= beta,
+                Bound::Upper => entry.score <= alpha,
+            };
+            // On the principal variation a cutoff would shorten the line.
+            if cutoff && beta - alpha == 1 {
+                return entry.score;
+            }
+            keep_entry = entry.depth > 0;
+        }
+
+        let original_alpha = alpha;
         let in_check = pos.in_check();
         let mut moves = MoveList::new();
         let mut best;
@@ -1036,9 +1169,18 @@ impl Searcher<'_> {
                 return mated_in(ply);
             }
             best = -INFINITY;
+            self.evals[ply] = NO_EVAL;
         } else {
-            best = self.static_eval(pos, ply);
+            best = match self.surely_reaches(pos, ply, beta) {
+                Some(eval) => eval,
+                None => self.static_eval(pos, ply),
+            };
+            self.evals[ply] = best;
             if best >= beta {
+                if !keep_entry {
+                    self.tt
+                        .store(pos.hash(), Move::NULL, best, 0, Bound::Lower, ply);
+                }
                 return best;
             }
             alpha = alpha.max(best);
@@ -1051,13 +1193,21 @@ impl Searcher<'_> {
             pos,
             &mut moves,
             &mut keys,
-            Move::NULL,
+            tt_move,
             &NO_KILLERS,
             self.history,
             &Context::NONE,
         )
         .skip_losing_captures(!in_check);
-        for mv in picker.by_ref() {
+        let mut best_move = Move::NULL;
+        let mut upcoming = picker.next();
+        while let Some(mv) = upcoming {
+            self.tt.prefetch(pos.likely_hash_after(mv));
+            upcoming = picker.next();
+            if let Some(next) = upcoming {
+                self.tt.prefetch(pos.likely_hash_after(next));
+            }
+            self.arrivals[ply] = arrival(pos, mv);
             self.played_conts[ply] = Some(continuation(moved_piece(pos, mv), mv.to()));
             let mut child = *pos;
             child.make_move(mv);
@@ -1069,11 +1219,22 @@ impl Searcher<'_> {
                 best = score;
                 if score > alpha {
                     alpha = score;
+                    best_move = mv;
                     if alpha >= beta {
                         break;
                     }
                 }
             }
+        }
+        if !self.aborted && !keep_entry {
+            let bound = if best >= beta {
+                Bound::Lower
+            } else if best > original_alpha {
+                Bound::Exact
+            } else {
+                Bound::Upper
+            };
+            self.tt.store(pos.hash(), best_move, best, 0, bound, ply);
         }
         best
     }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use chess_core::Color;
+use chess_core::{Color, Move};
 
 /// Constraints from the `go` command. Unset fields impose no limit.
 #[derive(Clone, Debug, Default)]
@@ -26,6 +26,11 @@ pub struct SearchLimits {
     /// How much worse than equal a draw counts for the side to move at the
     /// root, in centipawns. Zero searches draws as equal.
     pub contempt: i32,
+    /// The only moves to consider at the root; empty for all of them.
+    pub search_moves: Vec<Move>,
+    /// How many of the best moves get a line and a score of their own. Zero
+    /// counts as one. Every further line costs about one more search.
+    pub multi_pv: usize,
 }
 
 /// Time budget relative to the search start.

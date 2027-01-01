@@ -92,7 +92,7 @@ fn quiescence_sees_recapture() {
 fn repetition_of_game_position_is_draw() {
     // White is a queen down; returning to a position from the game history
     // must be scored as a draw.
-    let start = Position::from_fen("6k1/8/8/8/8/8/q7/6K1 w - - 10 40").unwrap();
+    let start = Position::from_fen("6k1/5ppp/8/8/8/8/q4PPP/6K1 w - - 10 40").unwrap();
     let mut pos = start;
     let mut history = Vec::new();
     for text in ["g1h1", "a2b2", "h1g1", "b2a2"] {
@@ -193,4 +193,62 @@ fn helper_threads_find_the_same_mate_and_stop_with_the_search() {
     );
     assert_eq!(r.best_move.uci(false).to_string(), "a1a8");
     assert_eq!(r.score, MATE - 1);
+}
+
+#[test]
+fn several_lines_differ_in_their_first_move_and_come_best_first() {
+    let pos = Position::from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1").unwrap();
+    let limits = |multi_pv| SearchLimits {
+        depth: Some(5),
+        multi_pv,
+        ..Default::default()
+    };
+    let mut lines = Vec::new();
+    let result = search(
+        &pos,
+        &[],
+        &limits(3),
+        &AtomicBool::new(false),
+        &TranspositionTable::new(1),
+        &mut Memory::new(),
+        &mut [],
+        |info| {
+            if info.depth == 5 {
+                lines.push((info.rank, info.score, info.pv[0]));
+            }
+        },
+    );
+    let ranks: Vec<_> = lines.iter().map(|line| line.0).collect();
+    assert_eq!(ranks, [Some(1), Some(2), Some(3)]);
+    assert!(lines.is_sorted_by(|a, b| a.1 >= b.1 && a.2 != b.2));
+    assert_eq!((result.score, result.best_move), (lines[0].1, lines[0].2));
+    assert_eq!(result.score, MATE - 1);
+    assert!(!is_mate(lines[1].1));
+    // More lines than moves are no problem.
+    run(&pos, &[], &limits(500));
+}
+
+#[test]
+fn only_the_wanted_moves_are_searched_and_the_table_does_not_learn_it() {
+    let pos = Position::from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1").unwrap();
+    let wanted = ["a1a2", "g1f1"].map(|text| pos.parse_uci_move(text, false).unwrap());
+    let limits = SearchLimits {
+        depth: Some(5),
+        search_moves: wanted.to_vec(),
+        ..Default::default()
+    };
+    let tt = TranspositionTable::new(1);
+    let stop = AtomicBool::new(false);
+    let result = search(
+        &pos,
+        &[],
+        &limits,
+        &stop,
+        &tt,
+        &mut Memory::new(),
+        &mut [],
+        |_| {},
+    );
+    assert!(wanted.contains(&result.best_move));
+    assert!(tt.probe(pos.hash(), 0).is_none());
 }

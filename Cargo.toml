@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/chess-core", "crates/search", "crates/datagen", "crates/engine"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -23,10 +23,3 @@ panic = "abort"
 # while debug assertions (invariant checks) stay enabled.
 [profile.dev]
 opt-level = 1
-
-# The build script searches magic numbers; run it optimised in every profile.
-[profile.dev.build-override]
-opt-level = 3
-
-[profile.release.build-override]
-opt-level = 3

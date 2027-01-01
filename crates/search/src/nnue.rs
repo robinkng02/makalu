@@ -1,4 +1,4 @@
-//! Neural network evaluation: (768 -> 768) x 2 -> 8 with SCReLU activation.
+//! Neural network evaluation: (768 -> 1024) x 2 -> 8 with SCReLU activation.
 //!
 //! The 768 inputs are piece type x own/opponent x square. The first layer
 //! ("accumulator") sees the board once from each colour's side. Since a move
@@ -20,12 +20,12 @@ use crate::huge_pages;
 use crate::score::{DRAW, MATE_BOUND, MAX_PLY, Score};
 
 const INPUTS: usize = 768;
-const HIDDEN: usize = 768;
+const HIDDEN: usize = 1024;
 const BUCKETS: usize = 8;
 
 /// Quantisation factors of the first layer and of the output weights.
-const QA: i32 = 255;
-const QB: i32 = 64;
+const QA: i32 = 64;
+const QB: i32 = 256;
 
 static FILE: &[u8] = include_bytes!("../makalu.nnue");
 static NETWORK: LazyLock<Box<Network>> = LazyLock::new(|| Network::parse(FILE));
@@ -33,7 +33,7 @@ static NETWORK: LazyLock<Box<Network>> = LazyLock::new(|| Network::parse(FILE));
 /// Aligned to a huge page, so that all of it lies in such pages.
 #[repr(align(0x20_0000))]
 struct Network {
-    feature_weights: [[i16; HIDDEN]; INPUTS],
+    feature_weights: [Row; INPUTS],
     feature_biases: [i16; HIDDEN],
     /// Per bucket, first the side to move's half, then the opponent's.
     output_weights: [[[i16; HIDDEN]; 2]; BUCKETS],
@@ -46,16 +46,18 @@ impl Network {
     /// in spirit; tests catch it.
     fn parse(file: &[u8]) -> Box<Network> {
         let (header, body) = file.split_at(16);
-        assert_eq!(&header[..8], b"KNNUE003", "unknown network format");
+        assert_eq!(&header[..8], b"KNNUE008", "unknown network format");
         let u32_at = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
         assert_eq!(u32_at(8) as usize, HIDDEN, "unexpected layer size");
 
-        let shorts = INPUTS * HIDDEN + HIDDEN + BUCKETS * 2 * HIDDEN;
+        let bytes = INPUTS * HIDDEN;
+        let shorts = HIDDEN + BUCKETS * 2 * HIDDEN;
         assert_eq!(
             body.len(),
-            2 * shorts + 4 * BUCKETS,
+            bytes + 2 * shorts + 4 * BUCKETS,
             "unexpected network size"
         );
+        let (rows, body) = body.split_at(bytes);
         let (weights, biases) = body.split_at(2 * shorts);
         let mut weights = weights
             .as_chunks()
@@ -72,10 +74,11 @@ impl Network {
             output_biases,
             ..
         } = &mut *net;
-        let targets = feature_weights
-            .as_flattened_mut()
+        for (target, &byte) in feature_weights.as_flattened_mut().iter_mut().zip(rows) {
+            *target = byte as i8;
+        }
+        let targets = feature_biases
             .iter_mut()
-            .chain(feature_biases)
             .chain(output_weights.as_flattened_mut().as_flattened_mut());
         for (target, weight) in targets.zip(&mut weights) {
             *target = weight;
@@ -106,9 +109,13 @@ impl Network {
 
 type Half = [i16; HIDDEN];
 
+/// Weights of one input. Bytes, because updates wait for memory more than for
+/// arithmetic.
+type Row = [i8; HIDDEN];
+
 /// Sum of `clamp(x, 0, QA)^2 * w`.
 ///
-/// Written so the compiler vectorises it: `|w| <= 127`, so the first product
+/// Written so the compiler vectorises it: `|w| <= 511`, so the first product
 /// fits 16 bits. Partial sums may wrap, the total fits.
 #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 fn plain_screlu_dot(values: &Half, weights: &Half) -> i32 {
@@ -202,10 +209,22 @@ impl View {
 }
 
 /// First-layer output for both colours, with the pieces it was built from.
+///
+/// The halves start at a cache line, or else many registers read from them
+/// would lie across two lines.
 #[derive(Clone)]
+#[repr(C, align(64))]
 struct Accumulator {
     halves: [Half; 2],
     views: [View; 2],
+    pieces: Pieces,
+}
+
+/// One half of an [`Accumulator`] on its own.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Crossing {
+    half: Half,
     pieces: Pieces,
 }
 
@@ -299,20 +318,23 @@ fn apply(net: &Network, view: View, base: &Half, changes: &Changes, target: &mut
     }
     for change in removed {
         for (value, weight) in target.iter_mut().zip(weights(change)) {
-            *value = value.wrapping_sub(*weight);
+            *value = value.wrapping_sub(i16::from(*weight));
         }
     }
     for change in added {
         for (value, weight) in target.iter_mut().zip(weights(change)) {
-            *value = value.wrapping_add(*weight);
+            *value = value.wrapping_add(i16::from(*weight));
         }
     }
 }
 
 /// One pass that takes the inputs `from` out and puts `to` in. Reads `base`,
 /// or `target` itself if there is none.
-fn replace<const N: usize>(target: &mut Half, base: Option<&Half>, from: [&Half; N], to: &Half) {
-    let change = |i: usize| from.iter().fold(to[i], |sum, w| sum.wrapping_sub(w[i]));
+fn replace<const N: usize>(target: &mut Half, base: Option<&Half>, from: [&Row; N], to: &Row) {
+    let change = |i: usize| {
+        let taken = from.iter().map(|weights| i16::from(weights[i]));
+        taken.fold(i16::from(to[i]), i16::wrapping_sub)
+    };
     match base {
         Some(base) => {
             for i in 0..HIDDEN {
@@ -337,7 +359,7 @@ pub struct Evaluator {
     stack: Box<[Accumulator]>,
     /// By colour and half of the board its king is on: the accumulator after
     /// the last crossing to it. Closer to the next one than an empty board.
-    crossings: Box<[[(Half, Pieces); 2]; 2]>,
+    crossings: Box<[[Crossing; 2]; 2]>,
 }
 
 impl Evaluator {
@@ -348,10 +370,14 @@ impl Evaluator {
             views: Color::ALL.map(|color| View { color, flip: 0 }),
             pieces: Pieces::NONE,
         };
+        let crossing = Crossing {
+            half: net.feature_biases,
+            pieces: Pieces::NONE,
+        };
         Evaluator {
             net,
             stack: vec![empty; MAX_PLY].into_boxed_slice(),
-            crossings: Box::new([[(net.feature_biases, Pieces::NONE); 2]; 2]),
+            crossings: Box::new([[crossing; 2]; 2]),
         }
     }
 
@@ -395,11 +421,11 @@ impl Evaluator {
         let changes = Changes::between(&self.stack[base].pieces, &pieces);
         for (i, view) in views.into_iter().enumerate() {
             if view != self.stack[base].views[i] {
-                let (half, known) = &mut self.crossings[i][usize::from(view.flip & 1)];
-                let changes = Changes::between(known, &pieces);
+                let last = &mut self.crossings[i][usize::from(view.flip & 1)];
+                let changes = Changes::between(&last.pieces, &pieces);
                 let target = &mut self.stack[ply].halves[i];
-                apply(self.net, view, half, &changes, target);
-                (*half, *known) = (*target, pieces);
+                apply(self.net, view, &last.half, &changes, target);
+                (last.half, last.pieces) = (*target, pieces);
             } else if base == ply {
                 // Rare enough (siblings) that a copy of the old values is fine.
                 let old = self.stack[ply].halves[i];
@@ -479,8 +505,8 @@ mod tests {
             (low + (state >> 8) as i32 % (high - low + 1)) as i16
         };
         for _ in 0..100 {
-            let values: Half = std::array::from_fn(|_| random(-400, 700));
-            let weights: Half = std::array::from_fn(|_| random(-127, 127));
+            let values: Half = std::array::from_fn(|_| random(-100, 200));
+            let weights: Half = std::array::from_fn(|_| random(-511, 511));
             let exact: i32 = (values.iter().zip(&weights))
                 .map(|(&x, &w)| i32::from(x).clamp(0, QA).pow(2) * i32::from(w))
                 .sum();

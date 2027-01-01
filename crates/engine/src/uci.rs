@@ -22,6 +22,8 @@ const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
 const MAX_CONTEMPT: i32 = 100;
 const MAX_THREADS: usize = 512;
+/// No position has more legal moves.
+const MAX_MULTI_PV: usize = 218;
 
 struct SearchThread {
     stop: Arc<AtomicBool>,
@@ -37,6 +39,7 @@ pub struct Uci<W: Write + Send + 'static> {
     chess960: bool,
     move_overhead: Duration,
     contempt: i32,
+    multi_pv: usize,
     tt: Arc<TranspositionTable>,
     /// Only ever locked by the one search running at a time.
     /// One per search thread.
@@ -68,6 +71,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             chess960: false,
             move_overhead: Duration::from_millis(DEFAULT_MOVE_OVERHEAD_MS),
             contempt: 0,
+            multi_pv: 1,
             tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
             memories: Arc::default(),
             threads: 1,
@@ -167,6 +171,9 @@ impl<W: Write + Send + 'static> Uci<W> {
         self.send(format_args!(
             "option name Threads type spin default 1 min 1 max {MAX_THREADS}"
         ))?;
+        self.send(format_args!(
+            "option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}"
+        ))?;
         self.send(format_args!("option name Ponder type check default false"))?;
         self.send(format_args!(
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
@@ -220,6 +227,12 @@ impl<W: Write + Send + 'static> Uci<W> {
                 .ok()
                 .filter(|threads| (1..=MAX_THREADS).contains(threads))
                 .ok_or_else(|| format!("invalid value '{value}' for Threads"))?;
+        } else if name.eq_ignore_ascii_case("MultiPV") {
+            self.multi_pv = value
+                .parse()
+                .ok()
+                .filter(|lines| (1..=MAX_MULTI_PV).contains(lines))
+                .ok_or_else(|| format!("invalid value '{value}' for MultiPV"))?;
         } else if name.eq_ignore_ascii_case("Move Overhead") {
             let ms = value
                 .parse::<u64>()
@@ -280,9 +293,10 @@ impl<W: Write + Send + 'static> Uci<W> {
         let mut limits = SearchLimits {
             move_overhead: self.move_overhead,
             contempt: self.contempt,
+            multi_pv: self.multi_pv,
             ..Default::default()
         };
-        let mut tokens = args.split_whitespace();
+        let mut tokens = args.split_whitespace().peekable();
         while let Some(token) = tokens.next() {
             match token {
                 "infinite" => limits.infinite = true,
@@ -296,6 +310,20 @@ impl<W: Write + Send + 'static> Uci<W> {
                 "movestogo" => limits.moves_to_go = Some(value(token, tokens.next())?),
                 "depth" => limits.depth = Some(value(token, tokens.next())?),
                 "nodes" => limits.nodes = Some(value(token, tokens.next())?),
+                "searchmoves" => {
+                    let mut next = || {
+                        let mv = self
+                            .position
+                            .parse_uci_move(tokens.peek()?, self.chess960)?;
+                        tokens.next();
+                        Some(mv)
+                    };
+                    let moves = &mut limits.search_moves;
+                    moves.extend(std::iter::from_fn(&mut next));
+                    if moves.is_empty() {
+                        return Err("expected legal moves after 'searchmoves'".into());
+                    }
+                }
                 _ => return Err(format!("unsupported go parameter '{token}'")),
             }
         }
@@ -333,8 +361,14 @@ impl<W: Write + Send + 'static> Uci<W> {
                     memory,
                     helpers,
                     |info| {
-                        last_info = InfoLine { info, chess960 }.to_string();
-                        let _ = send(&out, format_args!("{last_info}"));
+                        let line = InfoLine { info, chess960 }.to_string();
+                        let _ = send(&out, format_args!("{line}"));
+                        if info.rank.is_none_or(|rank| rank == 1) {
+                            last_info.clear();
+                        } else {
+                            last_info.push('\n');
+                        }
+                        last_info.push_str(&line);
                     },
                 );
                 // UCI: in infinite mode, `bestmove` may only be sent after
@@ -428,11 +462,13 @@ impl fmt::Display for InfoLine<'_, '_> {
         let info = self.info;
         let ms = info.elapsed.as_millis();
         let nps = (info.nodes as u128 * 1000) / ms.max(1);
+        write!(f, "info depth {} seldepth {}", info.depth, info.seldepth)?;
+        if let Some(rank) = info.rank {
+            write!(f, " multipv {rank}")?;
+        }
         write!(
             f,
-            "info depth {} seldepth {} score {} nodes {} nps {nps} hashfull {} time {ms} pv",
-            info.depth,
-            info.seldepth,
+            " score {} nodes {} nps {nps} hashfull {} time {ms} pv",
             score::uci(info.score),
             info.nodes,
             info.hashfull,
@@ -619,6 +655,42 @@ mod tests {
             (l.moves_to_go, l.depth, l.infinite),
             (Some(5), Some(7), true)
         );
+    }
+
+    #[test]
+    fn searchmoves_takes_moves_up_to_the_next_parameter() {
+        let (uci, _) = engine();
+        for args in [
+            "searchmoves e2e4 d2d4 depth 3",
+            "depth 3 searchmoves e2e4 d2d4",
+        ] {
+            let Ok(Go::Search(limits)) = uci.parse_go(args) else {
+                panic!("parse failed");
+            };
+            let moves: Vec<_> = (limits.search_moves.iter())
+                .map(|mv| mv.uci(false).to_string())
+                .collect();
+            assert_eq!(
+                (moves.join(" ").as_str(), limits.depth),
+                ("e2e4 d2d4", Some(3))
+            );
+        }
+        assert!(uci.parse_go("searchmoves").is_err());
+        assert!(uci.parse_go("searchmoves e2e5").is_err());
+    }
+
+    #[test]
+    fn multipv_reports_ranked_lines() {
+        let (_, out) = run(&["setoption name MultiPV value 2", "go depth 3"]);
+        let last: Vec<_> = out
+            .lines()
+            .filter(|l| l.contains("info depth 3 "))
+            .collect();
+        assert_eq!(last.len(), 2, "{out}");
+        assert!(last[0].contains(" multipv 1 score "), "{out}");
+        assert!(last[1].contains(" multipv 2 score "), "{out}");
+        let (_, out) = run(&["go depth 3"]);
+        assert!(!out.contains("multipv"), "{out}");
     }
 
     #[test]

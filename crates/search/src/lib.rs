@@ -7,6 +7,7 @@ pub mod limits;
 pub mod nnue;
 mod ordering;
 pub mod params;
+mod prediction;
 pub mod score;
 mod search;
 mod see;

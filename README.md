@@ -9,19 +9,19 @@ A strong UCI chess engine written in Rust, with a neural network trained only on
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
-[Download](../../releases) · [Usage](#usage) · [How it works](#how-it-works) · [Development](#development)
+[Download](../../releases/latest) · [Usage](#usage) · [How it works](#how-it-works) · [Development](#development)
 
 </div>
 
 Makalu is named after the pyramid-shaped mountain in the Himalayas, the fifth highest in the world. It plays standard chess and Chess960.
 
-**Strength:** about 3530 Elo on the CCRL Blitz scale (version 0.6.0, one thread). This is our own estimate from 2,016 games (2 min + 1 s per move, adjusted to CCRL's reference computer) against ten engines rated between 3525 and 3649 there, with an uncertainty of about ±20; Makalu has no official rating yet.
+**Strength:** about 3570 Elo on the CCRL Blitz scale (version 0.7.0, one thread). This is our own estimate from 300 games (2 min + 1 s per move, adjusted to CCRL's reference computer) against ten engines rated between 3525 and 3649 there, with an uncertainty of about ±30; Makalu has no official rating yet.
 
-Version 0.7.0 is stronger: a build shortly before it beat 0.6.0 by about 78 Elo (±12) in 1,000 direct games at 8 s + 0.08 s per move. Games between two versions of the same engine exaggerate differences, so expect less against other engines; that has not been measured yet.
+In direct games, the search and network of version 0.8.0 beat 0.7.0 by about 34 Elo (±9, 800 games at 40 s + 0.4 s per move). Less is to be expected against other engines; 0.8.0 has not been rated against them yet.
 
 ## Installation
 
-Download the file for your system from the [releases](../../releases):
+Download the file for your system from the [latest release](../../releases/latest):
 
 | System | File |
 |---|---|
@@ -42,19 +42,24 @@ Makalu has no board of its own. Add the file as a UCI engine to a chess program 
 |---|---|---|
 | `Hash` | 16 | Memory for the transposition table in MB; more helps in longer games |
 | `Threads` | 1 | Search threads, at most one per processor core |
+| `MultiPV` | 1 | How many of the best moves to show with a score and a line; for analysis, costs strength in games |
 | `Ponder` | false | Tells the GUI that Makalu can think on the opponent's time |
 | `Move Overhead` | 10 | Time in ms kept back per move; raise it for online play |
 | `Contempt` | 0 | How much a draw counts against Makalu, in centipawns |
 | `UCI_Chess960` | false | Chess960 castling |
+
+Makalu has no opening book of its own and does not use endgame tablebases.
 
 In a terminal, Makalu also understands `d` (show the board), `eval` (evaluate the position) and `go perft <depth>`.
 
 ## How it works
 
 - **Search:** alpha-beta with iterative deepening, a lock-free transposition table shared by all threads, and selective search: null-move pruning, late move reductions, singular extensions, ProbCut and others.
-- **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 768) × 2 → 8, embedded in the program.
+- **Evaluation:** a small, efficiently updated neural network (NNUE), (768 → 1024) × 2 → 8, embedded in the program.
 - **Training data:** only positions from games Makalu played against itself, scored by its own search. No games or evaluations of other engines are used.
 - **Testing:** changes that affect playing strength go through a statistical test (SPRT) over up to several thousand games, and most are kept only if they pass. The results, including the few accepted without a clear one, are in the commit messages.
+
+The code was written with Claude (AI) under the author's direction.
 
 ## Building
 
@@ -109,7 +114,7 @@ tools/venv/bin/python training/train.py nets/NAME data/NAME.bin   # writes nets/
 
 Copy the network to `crates/search/makalu.nnue` and rebuild to use it. `makalu rescore <in> <out> <nodes> <threads>` scores existing positions again with a stronger version.
 
-`training/hard_openings.py` collects positions from match games that the engine lost without seeing it coming. With such a file as a fifth argument, `datagen` starts its games there.
+Two scripts collect positions that the engine misjudges: `training/hard_openings.py` from match games that went worse than it thought, and `training/misjudged.py` by comparing short with long searches. With such a file as a fifth argument, `datagen` starts its games there.
 
 ### Contributing
 

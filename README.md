@@ -17,7 +17,7 @@ Makalu is named after the pyramid-shaped mountain in the Himalayas, the fifth hi
 
 **Strength:** about 3570 Elo on the CCRL Blitz scale (version 0.7.0, one thread). This is our own estimate from 300 games (2 min + 1 s per move, adjusted to CCRL's reference computer) against ten engines rated between 3525 and 3649 there, with an uncertainty of about ±30; Makalu has no official rating yet.
 
-Version 0.6.0 reached about 3530 (±20) against the same engines in 2,016 games.
+In direct games, the search and network of version 0.8.0 beat 0.7.0 by about 34 Elo (±9, 800 games at 40 s + 0.4 s per move). Less is to be expected against other engines; 0.8.0 has not been rated against them yet.
 
 ## Installation
 
